@@ -1430,8 +1430,20 @@ static void runUpdateScreen();
 static std::string installedReleaseTag();
 static void pollUpdateNotification();
 static void drawUpdateNotification();
-static int dropdown(const char *title, const char *const *labels, int n, int cur,
-                    bool localizeTitle=false,bool localizeChoices=false);
+// The caller owns the page and row for the duration of the dropdown.
+struct DropdownAnchor {
+  SDL_Rect row{};
+  std::function<void()> drawPage;
+};
+
+enum class RowSwitch { None, Off, On, DisabledOff, DisabledOn };
+static RowSwitch rowSwitch(bool on,bool enabled=true) {
+  if(!enabled) return on?RowSwitch::DisabledOn:RowSwitch::DisabledOff;
+  return on?RowSwitch::On:RowSwitch::Off;
+}
+
+static int dropdown(const DropdownAnchor &anchor,const char *const *labels,int count,int current,
+                    bool localizeChoices=false);
 static void beginScreenFx();
 static void drawFadeIn();
 static void waitForNextFrame(bool forceAnimation=false);
@@ -3625,6 +3637,8 @@ static bool mountSmbInteractive(const SwitchStorage::SmbShare &share) {
   return mounted;
 }
 
+static void drawSwitch(int rightX,int centerY,int height,bool on,bool enabled);
+
 static bool editSmbShare(SwitchStorage::SmbShare &share,bool creating) {
   SwitchStorage::SmbShare edited=share;
   constexpr int fieldCount=7,saveRow=7,totalRows=8;
@@ -3752,13 +3766,16 @@ static bool editSmbShare(SwitchStorage::SmbShare &share,bool creating) {
       edited.user.empty()?"Guest":edited.user,
       password,
       edited.domain.empty()?"Optional":edited.domain,
-      edited.autoMount?"On":"Off"
+      ""
     };
     for(int index=0;index<fieldCount;index++){
       int y=y0+index*rowHeight; bool current=sel==index;
       if(current) drawRowHighlight(margin+8,y,formWidth-16,rowHeight-2);
       drawText(g_font_sm,margin+30,y+(rowHeight-fontHeight(g_font_sm))/2,labels[index],current?COL_VAL:COL_DIM);
-      drawScrollTextR(g_font,margin+formWidth-24,y+(rowHeight-fontHeight(g_font))/2,formWidth/2-30,values[index].c_str(),current?COL_VAL:COL_TXT);
+      if(index==fieldCount-1)
+        drawSwitch(margin+formWidth-24,y+rowHeight/2,22,edited.autoMount,true);
+      else
+        drawScrollTextR(g_font,margin+formWidth-24,y+(rowHeight-fontHeight(g_font))/2,formWidth/2-30,values[index].c_str(),current?COL_VAL:COL_TXT);
     }
     int buttonY=y0+fieldCount*rowHeight+10; bool buttonSelected=sel==saveRow;
     drawButtonPanel(margin+14,buttonY,formWidth-28,rowHeight-4,buttonSelected);
@@ -3808,6 +3825,24 @@ static void networkSharesScreen() {
     bool rebuild=false;
     while(!rebuild){
       if(!beginUiFrame()) return;
+      const auto drawPage = [&] {
+        clearUiBackground();
+        std::string summary=std::to_string(shares.size())+(shares.size()==1?" saved share":" saved shares");
+        drawLocalizedHeader("SMB network shares",summary.c_str());
+        glassPanel(44,listY-8,SW-88,std::max(1,std::min(vis,n-top))*rowHeight+16);
+        for(int row=0;row<vis&&top+row<n;row++){
+          int index=top+row,y=listY+row*rowHeight; bool current=index==sel;
+          if(current) drawRowHighlight(56,y+2,SW-112,rowHeight-4);
+          if(index==0) drawText(g_font,82,y+(rowHeight-fontHeight(g_font))/2,"[ Add SMB share ]",current?COL_VAL:COL_HI);
+          else { const auto &share=shares[index-1]; bool mounted=SwitchStorage::IsSmbMounted(share.id);
+            drawText(g_font,82,y+4,fittedText(g_font,share.name,SW/2).c_str(),current?COL_VAL:COL_TXT);
+            std::string status=mounted?"Connected":(share.autoMount?"Disconnected - auto":"Disconnected");
+            drawTextR(g_font_sm,SW-82,y+8,status.c_str(),mounted?(SDL_Color){120,220,120,255}:COL_DIM);
+            std::string address="smb://"+share.server+"/"+share.share+(share.path.empty()?std::string{}:"/"+share.path);
+            drawText(g_font_sm,82,y+34,ellipsizedText(g_font_sm,address,SW-340).c_str(),COL_DIM); }
+        }
+        drawSettingsFooter("A  Select       B  Back");
+      };
       SDL_Event event; navRepeat();
       while(pollUiEvent(event)){
         pumpStick(event); int tx=0,ty=0; TouchKind touch=touchFeed(event,&tx,&ty);
@@ -3833,7 +3868,7 @@ static void networkSharesScreen() {
           } else {
             auto &share=shares[sel-1]; bool mounted=SwitchStorage::IsSmbMounted(share.id);
             const char *actions[]={mounted?"Disconnect":"Connect","Edit","Toggle connect at startup","Remove"};
-            int action=dropdown(share.name.c_str(),actions,4,0);
+            int action=dropdown({{56,listY+(sel-top)*rowHeight,SW-112,rowHeight},drawPage},actions,4,-1,true);
             if(action==0){
               if(mounted) SwitchStorage::UnmountSmb(share.id);
               else mountSmbInteractive(share);
@@ -3858,22 +3893,7 @@ static void networkSharesScreen() {
         if(sel>=top+vis) top=sel-vis+1;
       }
       if(rebuild) break;
-      clearUiBackground();
-      std::string summary=std::to_string(shares.size())+(shares.size()==1?" saved share":" saved shares");
-      drawLocalizedHeader("SMB network shares",summary.c_str());
-      glassPanel(44,listY-8,SW-88,std::max(1,std::min(vis,n-top))*rowHeight+16);
-      for(int row=0;row<vis&&top+row<n;row++){
-        int index=top+row,y=listY+row*rowHeight; bool current=index==sel;
-        if(current) drawRowHighlight(56,y+2,SW-112,rowHeight-4);
-        if(index==0) drawText(g_font,82,y+(rowHeight-fontHeight(g_font))/2,"[ Add SMB share ]",current?COL_VAL:COL_HI);
-        else { const auto &share=shares[index-1]; bool mounted=SwitchStorage::IsSmbMounted(share.id);
-          drawText(g_font,82,y+4,fittedText(g_font,share.name,SW/2).c_str(),current?COL_VAL:COL_TXT);
-          std::string status=mounted?"Connected":(share.autoMount?"Disconnected - auto":"Disconnected");
-          drawTextR(g_font_sm,SW-82,y+8,status.c_str(),mounted?(SDL_Color){120,220,120,255}:COL_DIM);
-          std::string address="smb://"+share.server+"/"+share.share+(share.path.empty()?std::string{}:"/"+share.path);
-          drawText(g_font_sm,82,y+34,ellipsizedText(g_font_sm,address,SW-340).c_str(),COL_DIM); }
-      }
-      drawSettingsFooter("A  Select       B  Back");
+      drawPage();
       SDL_RenderPresent(g_ren); waitForNextFrame();
     }
   }
@@ -4089,7 +4109,7 @@ static bool browserHasActions(const BrowserItem &item,BrowserMode mode) {
   return mode==BrowserMode::Manage || item.directory;
 }
 
-static bool browserActions(const BrowserItem &item,BrowserMode mode) {
+static bool browserActions(const BrowserItem &item,BrowserMode mode,const DropdownAnchor &anchor) {
   if(item.kind!=BrowserItemKind::Directory&&item.kind!=BrowserItemKind::File&&item.kind!=BrowserItemKind::Use) return false;
   std::vector<std::string> labels;
   if(mode==BrowserMode::Manage){ labels={"Copy","Move","Rename"}; }
@@ -4102,7 +4122,7 @@ static bool browserActions(const BrowserItem &item,BrowserMode mode) {
   }
   if(labels.empty()) return false;
   std::vector<const char*> choices; for(const auto &label:labels) choices.push_back(label.c_str());
-  int action=dropdown("File options",choices.data(),(int)choices.size(),0,true,true);
+  int action=dropdown(anchor,choices.data(),(int)choices.size(),-1,true);
   if(action<0) return false;
   if(mode==BrowserMode::Manage&&action==0){ g_fileClipboard={item.path,false}; toastStatic("Copied to clipboard"); return false; }
   if(mode==BrowserMode::Manage&&action==1){ g_fileClipboard={item.path,true}; toastStatic("Move queued"); return false; }
@@ -4156,6 +4176,39 @@ static std::string runFileBrowser(const std::string &start,BrowserMode mode) {
       if(pumpUsbInitialization()) { locationsGeneration=SwitchStorage::UsbStatusGeneration(); rebuild=true; break; }
       const uint64_t currentGeneration=SwitchStorage::UsbStatusGeneration();
       if(currentGeneration!=locationsGeneration){ locationsGeneration=currentGeneration; rebuild=true; break; }
+      const auto drawPage = [&] {
+        clearUiBackground();
+        const char *title=mode==BrowserMode::Manage?"File manager":
+                          mode==BrowserMode::SelectImage?"Select local cover":"Select game folder";
+        const std::string location=current.empty()?uiText("Locations"):current;
+        drawHeader(tr(title),location.c_str());
+        glassPanel(42,listY-11,SW-84,std::max(1,std::min(vis,n-top))*rowH+16);
+        for(int row=0;row<vis&&top+row<n;row++){
+          int index=top+row,y=listY+row*rowH; bool selected=index==sel; const auto &item=items[index];
+          if(selected) drawRowHighlight(54,y-3,SW-108,rowH-4);
+          SDL_Color color=item.kind==BrowserItemKind::Use||item.kind==BrowserItemKind::Paste||item.kind==BrowserItemKind::Favorite?COL_HI:(item.directory?COL_TXT:(SDL_Color){120,220,120,255});
+          const std::string value=ellipsizedText(g_font_sm,item.value,SW/3);
+          const int valueWidth=value.empty()?0:textW(g_font_sm,value.c_str());
+          const int labelWidth=std::max(80,SW-180-(valueWidth?valueWidth+32:0));
+          if(selected) drawScrollTextL(g_font,80,y,labelWidth,item.label.c_str(),COL_VAL);
+          else drawText(g_font,80,y,fittedText(g_font,item.label,labelWidth).c_str(),color);
+          if(!value.empty()) drawTextR(g_font_sm,SW-80,y+3,value.c_str(),selected?COL_VAL:COL_DIM);
+        }
+        // A both descends into folders and picks files, so it is "Select"; the
+        // rest of the row depends on what this row and the clipboard can do.
+        const BrowserItem &row=items[sel];
+        const bool canEject=mode==BrowserMode::Manage&&current.empty()&&!row.storageId.empty();
+        const bool canPaste=mode==BrowserMode::Manage&&!current.empty()&&!g_fileClipboard.path.empty();
+        const bool canOpen=!(mode==BrowserMode::Manage&&row.kind==BrowserItemKind::File);
+        FootItem footer[5];int hintCount=0;
+        if(canOpen) footer[hintCount++]={"A","Select"};
+        if(browserHasActions(row,mode))
+          footer[hintCount++]={"X",mode==BrowserMode::Manage?"Actions":"Pin"};
+        if(canPaste) footer[hintCount++]={"Y","Paste"};
+        if(canEject) footer[hintCount++]={"+","Safe eject"};
+        footer[hintCount++]={"B","Back"};
+        drawFooterHints(footer,hintCount,SH-26);
+      };
       SDL_Event event; navRepeat();
       while(pollUiEvent(event)){
         pumpStick(event); int tx=0,ty=0; TouchKind touch=touchFeed(event,&tx,&ty);
@@ -4169,7 +4222,7 @@ static std::string runFileBrowser(const std::string &start,BrowserMode mode) {
         if(event.cbutton.button==SDL_CONTROLLER_BUTTON_DPAD_UP) sel=(sel+n-1)%n;
         else if(event.cbutton.button==SDL_CONTROLLER_BUTTON_DPAD_DOWN) sel=(sel+1)%n;
         else if(event.cbutton.button==BTN_CANCEL){ if(current.empty()) return {}; current=parentFolder(current); sel=top=0; rebuild=true; }
-        else if(event.cbutton.button==BTN_X){ if(browserActions(items[sel],mode)) rebuild=true; }
+        else if(event.cbutton.button==BTN_X){ if(browserActions(items[sel],mode,{{54,listY+(sel-top)*rowH,SW-108,rowH},drawPage})) rebuild=true; }
         else if(event.cbutton.button==SDL_CONTROLLER_BUTTON_START&&mode==BrowserMode::Manage&&
                 current.empty()&&!items[sel].storageId.empty()){
           if(ejectUsbLocation(items[sel].storageId)) rebuild=true;
@@ -4192,37 +4245,7 @@ static std::string runFileBrowser(const std::string &start,BrowserMode mode) {
         if(sel>=top+vis) top=sel-vis+1;
       }
       if(rebuild) break;
-      clearUiBackground();
-      const char *title=mode==BrowserMode::Manage?"File manager":
-                        mode==BrowserMode::SelectImage?"Select local cover":"Select game folder";
-      const std::string location=current.empty()?uiText("Locations"):current;
-      drawHeader(tr(title),location.c_str());
-      glassPanel(42,listY-11,SW-84,std::max(1,std::min(vis,n-top))*rowH+16);
-      for(int row=0;row<vis&&top+row<n;row++){
-        int index=top+row,y=listY+row*rowH; bool selected=index==sel; const auto &item=items[index];
-        if(selected) drawRowHighlight(54,y-3,SW-108,rowH-4);
-        SDL_Color color=item.kind==BrowserItemKind::Use||item.kind==BrowserItemKind::Paste||item.kind==BrowserItemKind::Favorite?COL_HI:(item.directory?COL_TXT:(SDL_Color){120,220,120,255});
-        const std::string value=ellipsizedText(g_font_sm,item.value,SW/3);
-        const int valueWidth=value.empty()?0:textW(g_font_sm,value.c_str());
-        const int labelWidth=std::max(80,SW-180-(valueWidth?valueWidth+32:0));
-        if(selected) drawScrollTextL(g_font,80,y,labelWidth,item.label.c_str(),COL_VAL);
-        else drawText(g_font,80,y,fittedText(g_font,item.label,labelWidth).c_str(),color);
-        if(!value.empty()) drawTextR(g_font_sm,SW-80,y+3,value.c_str(),selected?COL_VAL:COL_DIM);
-      }
-      // A both descends into folders and picks files, so it is "Select"; the
-      // rest of the row depends on what this row and the clipboard can do.
-      const BrowserItem &row=items[sel];
-      const bool canEject=mode==BrowserMode::Manage&&current.empty()&&!row.storageId.empty();
-      const bool canPaste=mode==BrowserMode::Manage&&!current.empty()&&!g_fileClipboard.path.empty();
-      const bool canOpen=!(mode==BrowserMode::Manage&&row.kind==BrowserItemKind::File);
-      FootItem footer[5];int hintCount=0;
-      if(canOpen) footer[hintCount++]={"A","Select"};
-      if(browserHasActions(row,mode))
-        footer[hintCount++]={"X",mode==BrowserMode::Manage?"Actions":"Pin"};
-      if(canPaste) footer[hintCount++]={"Y","Paste"};
-      if(canEject) footer[hintCount++]={"+","Safe eject"};
-      footer[hintCount++]={"B","Back"};
-      drawFooterHints(footer,hintCount,SH-26);
+      drawPage();
       SDL_RenderPresent(g_ren); waitForNextFrame();
     }
   }
@@ -4253,6 +4276,20 @@ static int choiceIdx(const Opt &o) {
   for (int i=0;i<o.nch;i++) if (!strcmp(o.ch[i].val, cur)) return i;
   return -1;
 }
+// Inspect the choices before translation so modes such as Off / Auto / On
+// and text summaries keep their full value.
+static RowSwitch optionSwitch(const Opt &option,bool enabled=true) {
+  if(option.type!=OT_CHOICE || option.nch!=2) return RowSwitch::None;
+  const std::string_view first = option.ch[0].label;
+  const std::string_view second = option.ch[1].label;
+  if(!((first=="Off" && second=="On") || (first=="On" && second=="Off")))
+    return RowSwitch::None;
+  const int index = choiceIdx(option);
+  if(index<0) return RowSwitch::None;
+  return rowSwitch(std::string_view(option.ch[index].label)=="On",enabled);
+}
+
+
 static bool optEnabled(const Opt &o) {
   if(o.type==OT_STATUS) return true;
   if(o.key && !strcmp(o.key,"EmuCore/Patches/XGKickSkip") &&
@@ -4518,15 +4555,29 @@ static int listVis(){ int v=(SH-LIST_Y0-settingsFooterReserve())/ROW_H; return v
 // small font, a drawn chevron when the value is a literal ">", and a marquee on
 // the label of the selected row. Label and value widths are computed against
 // each other so a long label can never collide with a long value.
+static void drawSwitch(int rightX,int centerY,int height,bool on,bool enabled) {
+  const int width = height * 9 / 5;
+  const int x = rightX - width;
+  const int y = centerY - height / 2;
+  const SDL_Color track = !enabled ? SDL_Color{44,52,62,255} :
+                          on ? COL_SEL : SDL_Color{58,68,82,255};
+  roundedRect(x,y,width,height,height/2,track);
+  const int inset = std::max(2,height/8);
+  const int knob = height - 2 * inset;
+  roundedRect(on?rightX-inset-knob:x+inset,y+inset,knob,knob,knob/2,
+              enabled?SDL_Color{245,250,255,255}:SDL_Color{140,150,160,255});
+}
+
 static void drawSettingsRowText(const char *label,const char *value,
                                 int slotY,int colW,int labelX,int valX,
                                 bool current,SDL_Color labelColor,
                                 SDL_Color valueColor,bool scrollValue=false,
-                                int rowHeight=0){
+                                int rowHeight=0,RowSwitch toggle=RowSwitch::None){
   const int actualRowHeight=rowHeight>0?rowHeight:settingsRowH();
   if(!current) fillRect(labelX,slotY+actualRowHeight-1,valX-labelX,1,(SDL_Color){255,255,255,10});
   const bool submenu=value&&strcmp(value,">")==0;
-  const int valueWidth=submenu?16:std::min(textW(g_font_sm,value),colW/2-32);
+  const int switchHeight=std::min(22,actualRowHeight-12);
+  const int valueWidth=submenu?16:toggle!=RowSwitch::None?switchHeight*9/5:std::min(textW(g_font_sm,value),colW/2-32);
   const int labelWidth=std::max(40,valX-labelX-valueWidth-24);
   const int y=slotY+(actualRowHeight-fontHeight(g_font))/2;
   if(current) drawScrollTextL(g_font,labelX,y,labelWidth,label,labelColor);
@@ -4536,6 +4587,10 @@ static void drawSettingsRowText(const char *label,const char *value,
     SDL_SetRenderDrawColor(g_ren,valueColor.r,valueColor.g,valueColor.b,valueColor.a);
     SDL_RenderDrawLine(g_ren,valX-10,cy-6,valX-4,cy);
     SDL_RenderDrawLine(g_ren,valX-4,cy,valX-10,cy+6);
+  }else if(toggle!=RowSwitch::None){
+    const bool on=toggle==RowSwitch::On || toggle==RowSwitch::DisabledOn;
+    const bool enabled=toggle==RowSwitch::On || toggle==RowSwitch::Off;
+    drawSwitch(valX,slotY+actualRowHeight/2,switchHeight,on,enabled);
   }else{
     const int valueY=slotY+(actualRowHeight-fontHeight(g_font_sm))/2;
     if(scrollValue) drawScrollTextR(g_font_sm,valX,valueY,colW/2-32,value,valueColor);
@@ -4635,6 +4690,12 @@ static const char *settingsScreenDescription(int screen) {
   }
 }
 
+static DropdownAnchor settingsDropdownAnchor(int rowY,int rowHeight,std::function<void()> drawPage) {
+  int colX,colW,labelX,valX;
+  listCol(&colX,&colW,&labelX,&valX);
+  return {{colX,rowY,colW,rowHeight},std::move(drawPage)};
+}
+
 static void renderSettings(int scr,int sel,int top,const char *ctx){
   clearUiBackground();
   const Screen &S=g_screens[scr];
@@ -4653,7 +4714,7 @@ static void renderSettings(int scr,int sel,int top,const char *ctx){
     SDL_Color vc = !en?(SDL_Color){92,98,110,255}:(cur?COL_VAL:COL_DIM);
     if(en) optValueVerdictColor(S.opts[i],&vc);
     char v[96]; optValue(S.opts[i],v,sizeof(v));
-    drawSettingsRowText(tr(S.opts[i].label),v,slotY,colW,labelX,valX,cur,lc,vc);
+    drawSettingsRowText(tr(S.opts[i].label),v,slotY,colW,labelX,valX,cur,lc,vc,false,0,optionSwitch(S.opts[i],en));
   }
   if(S.n>vis){
     int trH=vis*ROW_H, trX=colX+colW+16, trY=LIST_Y0-2;
@@ -4674,75 +4735,103 @@ static void renderSettings(int scr,int sel,int top,const char *ctx){
   footer[hintCount++]={"B","Back"};
   drawFooterHints(footer,hintCount,SH-26);
   drawFadeIn();
-  SDL_RenderPresent(g_ren);
 }
 
-static int dropdown(const char *title, const char *const *labels, int n, int cur,
-                    bool localizeTitle,bool localizeChoices) {
-  if(n<1) return -1;
-  int sel = (cur < 0 || cur >= n) ? 0 : cur, top = 0;
-  // Geometry is hoisted out of the loop so the hit test and the draw can never
-  // disagree about where a row is.
-  const int rowH=settingsRowH()+8,vis=std::min(n,std::max(1,(SH-240)/rowH));
-  const int pw=std::min(900,SW-64),ph=140+vis*rowH,px=(SW-pw)/2,py=(SH-ph)/2,ly=py+80;
-  beginScreenFx();
-  for (;;) {
-    if(!beginUiFrame()) return -1;
-    SDL_Event e;
+static int dropdown(const DropdownAnchor &anchor,const char *const *labels,int count,
+                           int current,bool localizeChoices) {
+  constexpr int itemHeight = 40;
+  constexpr int padding = 8;
+  constexpr int textInset = 20;
+  constexpr int markSpace = 28;
+  constexpr int maxVisible = 8;
+  const int screenWidth=SW, screenHeight=SH;
+  const SDL_Rect &row = anchor.row;
+  const auto label = [&](int index) { return localizeChoices?tr(labels[index]):labels[index]; };
+  int widest = 0;
+  for(int index=0;index<count;++index)
+    widest = std::max(widest,textW(g_font,label(index)));
+  const int width = std::clamp(widest + textInset * 2 + markSpace,
+                               220,std::max(220,row.w/2));
+  const int x = std::clamp(row.x + row.w - width,8,std::max(8,SW - width - 8));
+  const int spaceBelow = SH - settingsFooterReserve() - (row.y + row.h) - 4;
+  const int spaceAbove = row.y - topBarH() - 4;
+  const int wanted = std::min(count,maxVisible) * itemHeight + 2 * padding;
+  const bool below = spaceBelow >= wanted || spaceBelow >= spaceAbove;
+  const int visible = std::clamp(((below?spaceBelow:spaceAbove)-2*padding)/itemHeight,
+                                 1,std::min(count,maxVisible));
+  const int height = visible * itemHeight + 2 * padding;
+  const int y = std::clamp(below?row.y+row.h+2:row.y-height-2,8,std::max(8,SH-height-8));
+  int selection = std::clamp(current,0,count-1);
+  int top = std::clamp(selection-visible/2,0,std::max(0,count-visible));
+
+  while(beginUiFrame()){
+    SDL_Event event;
     navRepeat();
-    while (pollUiEvent(e)) {
-      pumpStick(e);
-      { int tx=0,ty=0; TouchKind tk=touchFeed(e,&tx,&ty);
-        if(touchScrollList(tk,sel,top,n,vis)) continue;
-        if(tk==TOUCH_TAP&&tx>=px+8&&tx<px+pw-8){
-          for(int r=0;r<vis&&top+r<n;r++) if(ty>=ly+r*rowH&&ty<ly+(r+1)*rowH) return top+r;
-        } }
-      if (e.type != SDL_CONTROLLERBUTTONDOWN) continue;
-      switch (e.cbutton.button) {
-        case SDL_CONTROLLER_BUTTON_DPAD_UP:   sel=(sel+n-1)%n; break;
-        case SDL_CONTROLLER_BUTTON_DPAD_DOWN: sel=(sel+1)%n;   break;
-        case BTN_CONFIRM: return sel;
-        case BTN_CANCEL:  return -1;
+    while(pollUiEvent(event)){
+      pumpStick(event);
+      int touchX=0,touchY=0;
+      if(SW!=screenWidth || SH!=screenHeight) return -1;
+      const TouchKind touch = touchFeed(event,&touchX,&touchY);
+      if(touchScrollList(touch,selection,top,count,visible)) continue;
+      if(touch==TOUCH_TAP){
+        if(touchX<x || touchX>=x+width || touchY<y+padding || touchY>=y+height-padding)
+          return -1;
+        const int item = top+(touchY-y-padding)/itemHeight;
+        return item;
       }
-      if(sel<top) top=sel;
-      if(sel>=top+vis) top=sel-vis+1;
-      if(top<0) top=0;
+      if(event.type==SDL_CONTROLLERBUTTONDOWN){
+        switch(event.cbutton.button){
+          case SDL_CONTROLLER_BUTTON_DPAD_UP: selection=(selection+count-1)%count; break;
+          case SDL_CONTROLLER_BUTTON_DPAD_DOWN: selection=(selection+1)%count; break;
+          case BTN_CONFIRM: return selection;
+          case BTN_CANCEL: return -1;
+        }
+      } else if(event.type==SDL_KEYDOWN){
+        if(event.key.keysym.sym==SDLK_RETURN) return selection;
+        if(event.key.keysym.sym==SDLK_ESCAPE) return -1;
+      }
+      if(selection<top) top=selection;
+      if(selection>=top+visible) top=selection-visible+1;
     }
-    clearUiBackground();
-    glassPanel(px,py,pw,ph);
-    const std::string_view heading=localizeTitle?g_localization.Translate(title):std::string_view(title);
-    drawScrollTextL(g_font_big,px+28,py+22,pw-56,heading.data(),COL_TXT);
-    fillRect(px+28,py+66,pw-56,1,(SDL_Color){255,255,255,24});
-    for(int r=0;r<vis && top+r<n;r++){
-      const int i=top+r,y=ly+r*rowH; const bool curr=(i==sel);
-      if(curr) drawRowHighlight(px+8,y,pw-16,rowH-4);
-      const std::string_view shown=localizeChoices?g_localization.Translate(labels[i]):std::string_view(labels[i]);
-      const int textY=y+(rowH-fontHeight(g_font))/2;
-      if(curr) drawScrollTextL(g_font,px+32,textY,pw-76,shown.data(),COL_VAL);
-      else drawText(g_font,px+32,textY,fittedText(g_font,std::string(shown),pw-76).c_str(),COL_TXT);
+
+    if(SW!=screenWidth || SH!=screenHeight) return -1;
+    anchor.drawPage();
+    fillRect(0,0,SW,SH,SDL_Color{0,0,0,70});
+    roundedRect(x+3,y+6,width,height,14,SDL_Color{0,0,0,110});
+    roundedPanel(x,y,width,height,COL_PANEL,COL_SEL,14,2);
+    for(int item=0;item<visible;++item){
+      const int index=top+item;
+      const int itemY=y+padding+item*itemHeight;
+      const bool selected=index==selection;
+      if(selected) roundedRect(x+6,itemY+2,width-12,itemHeight-4,8,COL_FOCUS);
+      drawText(g_font,x+textInset,itemY+(itemHeight-fontHeight(g_font))/2,
+               fittedText(g_font,label(index),width-textInset*2-markSpace).c_str(),
+               selected?COL_VAL:COL_TXT);
+      if(index==current)
+        roundedRect(x+width-textInset-10,itemY+itemHeight/2-5,10,10,5,COL_SEL);
     }
-    if(n>vis){
-      const int height=vis*rowH,thumb=std::max(12,height*vis/n);
-      fillRect(px+pw-18,ly,3,height,COL_CARD);
-      fillRect(px+pw-18,ly+(height-thumb)*top/(n-vis),3,thumb,COL_SEL);
+    if(count>visible){
+      const int trackHeight=visible*itemHeight;
+      const int thumbHeight=std::max(12,trackHeight*visible/count);
+      fillRect(x+width-7,y+padding,3,trackHeight,COL_CARD);
+      fillRect(x+width-7,y+padding+(trackHeight-thumbHeight)*top/(count-visible),
+               3,thumbHeight,COL_SEL);
     }
-    FootItem footer[]={{"A","Select"},{"B","Back"}};
-    drawFooterHints(footer,2,py+ph-28);
-    drawFadeIn();
     SDL_RenderPresent(g_ren);
     waitForNextFrame();
   }
+  return -1;
 }
-static void optChoosePopup(const Opt &o) {
+static void optChoosePopup(const Opt &o,const DropdownAnchor &anchor) {
   if(o.type!=OT_CHOICE || o.nch<=0) return;
-  std::vector<std::string> translated;
   std::vector<const char*> labels;
-  int n = o.nch>32?32:o.nch;
-  translated.reserve(n); labels.reserve(n);
-  for(int i=0;i<n;i++) translated.emplace_back(g_localization.Translate(o.ch[i].label));
-  for(const std::string &label:translated) labels.push_back(label.c_str());
-  int idx = dropdown(tr(o.label), labels.data(), n, choiceIdx(o));
-  if(idx>=0 && idx<o.nch) optSetChoice(o,o.ch[idx].val);
+  labels.reserve(o.nch);
+  const Choice *choices=o.ch;
+  for(int i=0;i<o.nch;++i)
+    labels.push_back(choices[i].label);
+  const int idx=dropdown(anchor,labels.data(),o.nch,choiceIdx(o),true);
+  if(idx>=0)
+    optSetChoice(o,o.ch[idx].val);
 }
 
 static int s_setSel[SCR_COUNT]={0}, s_setTop[SCR_COUNT]={0};
@@ -4811,7 +4900,8 @@ static void runSettings(int scr, SDL_GameController *pad, const char *ctx) {
             if(tok&&*tok) iniSet(o.key,tok);
             beginScreenFx();
           }
-          else if(o.type==OT_CHOICE && o.nch>2 && optEnabled(o)){ optChoosePopup(o); beginScreenFx(); }
+          else if(o.type==OT_CHOICE && o.nch>2 && optEnabled(o)){ optChoosePopup(o,settingsDropdownAnchor(settingsListY()+(sel-top)*settingsRowH(),settingsRowH(),
+                [&] { renderSettings(scr,sel,top,ctx); })); }
           else optAdjust(o,1);
           break;
         }
@@ -4831,6 +4921,7 @@ static void runSettings(int scr, SDL_GameController *pad, const char *ctx) {
       s_setSel[scr]=sel; s_setTop[scr]=top;
     }
     renderSettings(scr,sel,top,ctx);
+    SDL_RenderPresent(g_ren);
     waitForNextFrame();
   }
 }
@@ -4883,6 +4974,45 @@ static void launcherSettingsScreen() {
   beginScreenFx();
   for(;;){
     if(!beginUiFrame()){ finish(); return; }
+    const auto drawPage = [&] {
+      clearUiBackground();
+      drawHeader(tr("Launcher"),nullptr);
+      int colX,colW,labelX,valX; listCol(&colX,&colW,&labelX,&valX);
+      const int visible=std::min(std::max(1,(SH-LIST_Y0-190)/ROW_H),listCount);
+      const int rowFontHeight=fontHeight(g_font);
+      glassPanel(colX-12,LIST_Y0-10,colW+24,std::max(1,std::min(visible,listCount-top))*ROW_H+18);
+      if(sel<listCount){
+        float target=(float)(LIST_Y0+(sel-top)*ROW_H+1);
+        g_hy=(!g_uiAnimations||g_hy<0)?target:g_hy+(target-g_hy)*0.30f;
+        drawRowHighlight(colX,(int)g_hy,colW,ROW_H-2);
+      }
+      for(int row=0;row<visible&&top+row<listCount;row++){
+        int index=top+row,slotY=LIST_Y0+row*ROW_H; bool current=index==sel;
+        char value[96]; optValue(S_launcher[index],value,sizeof(value));
+        SDL_Color valueColor=current?COL_VAL:COL_DIM;
+        optValueVerdictColor(S_launcher[index],&valueColor);
+        drawSettingsRowText(tr(S_launcher[index].label),value,slotY,colW,labelX,valX,current,
+                            current?COL_VAL:COL_TXT,valueColor,false,0,optionSwitch(S_launcher[index]));
+      }
+      const int buttonWidth=std::min(500,SW-80),buttonHeight=58;
+      const int buttonX=(SW-buttonWidth)/2;
+      const int buttonY=std::min(SH-buttonHeight-104,LIST_Y0+visible*ROW_H+24);
+      const bool updateSelected=sel==updateRow;
+      drawButtonPanel(buttonX,buttonY,buttonWidth,buttonHeight,updateSelected);
+      drawTextC(g_font,SW/2,buttonY+(buttonHeight-rowFontHeight)/2,tr("Check for Updates"),updateSelected?COL_VAL:COL_TXT);
+      const std::string updateStatus=launcherUpdateStatusText();
+      drawTextC(g_font_sm,SW/2,buttonY+buttonHeight+8,updateStatus.c_str(),updateSelected?COL_VAL:COL_DIM);
+      const bool onOption=sel>=0&&sel<optionCount;
+      const char *confirm=onOption?confirmLabelForOption(S_launcher[sel]):"Select";
+      FootItem footer[5];int hintCount=0;
+      if(onOption&&canAdjustOption(S_launcher[sel])) footer[hintCount++]={"Left / Right","Change"};
+      if(confirm) footer[hintCount++]={"A",confirm};
+      footer[hintCount++]={"X","Info"};
+      if(onOption&&canResetOption(S_launcher[sel])) footer[hintCount++]={"Y","Reset"};
+      footer[hintCount++]={"B","Back"};
+      drawFooterHints(footer,hintCount,SH-26);
+      drawFadeIn();
+    };
     SDL_Event event; navRepeat();
     while(pollUiEvent(event)){
       pumpStick(event);
@@ -4920,7 +5050,7 @@ static void launcherSettingsScreen() {
         if(sel==updateRow){ runUpdateScreen(); beginScreenFx(); }
         else {
           const Opt &option=S_launcher[sel];
-          if(option.type==OT_CHOICE&&option.nch>2){ optChoosePopup(option); beginScreenFx(); }
+          if(option.type==OT_CHOICE&&option.nch>2){ optChoosePopup(option,settingsDropdownAnchor(settingsListY()+(sel-top)*settingsRowH(),settingsRowH(),drawPage)); }
           else optAdjust(option,1);
           applyChange();
         }
@@ -4945,43 +5075,7 @@ static void launcherSettingsScreen() {
       }
     }
 
-    clearUiBackground();
-    drawHeader(tr("Launcher"),nullptr);
-    int colX,colW,labelX,valX; listCol(&colX,&colW,&labelX,&valX);
-    const int visible=std::min(std::max(1,(SH-LIST_Y0-190)/ROW_H),listCount);
-    const int rowFontHeight=fontHeight(g_font);
-    glassPanel(colX-12,LIST_Y0-10,colW+24,std::max(1,std::min(visible,listCount-top))*ROW_H+18);
-    if(sel<listCount){
-      float target=(float)(LIST_Y0+(sel-top)*ROW_H+1);
-      g_hy=(!g_uiAnimations||g_hy<0)?target:g_hy+(target-g_hy)*0.30f;
-      drawRowHighlight(colX,(int)g_hy,colW,ROW_H-2);
-    }
-    for(int row=0;row<visible&&top+row<listCount;row++){
-      int index=top+row,slotY=LIST_Y0+row*ROW_H; bool current=index==sel;
-      char value[96]; optValue(S_launcher[index],value,sizeof(value));
-      SDL_Color valueColor=current?COL_VAL:COL_DIM;
-      optValueVerdictColor(S_launcher[index],&valueColor);
-      drawSettingsRowText(tr(S_launcher[index].label),value,slotY,colW,labelX,valX,current,
-                          current?COL_VAL:COL_TXT,valueColor);
-    }
-    const int buttonWidth=std::min(500,SW-80),buttonHeight=58;
-    const int buttonX=(SW-buttonWidth)/2;
-    const int buttonY=std::min(SH-buttonHeight-104,LIST_Y0+visible*ROW_H+24);
-    const bool updateSelected=sel==updateRow;
-    drawButtonPanel(buttonX,buttonY,buttonWidth,buttonHeight,updateSelected);
-    drawTextC(g_font,SW/2,buttonY+(buttonHeight-rowFontHeight)/2,tr("Check for Updates"),updateSelected?COL_VAL:COL_TXT);
-    const std::string updateStatus=launcherUpdateStatusText();
-    drawTextC(g_font_sm,SW/2,buttonY+buttonHeight+8,updateStatus.c_str(),updateSelected?COL_VAL:COL_DIM);
-    const bool onOption=sel>=0&&sel<optionCount;
-    const char *confirm=onOption?confirmLabelForOption(S_launcher[sel]):"Select";
-    FootItem footer[5];int hintCount=0;
-    if(onOption&&canAdjustOption(S_launcher[sel])) footer[hintCount++]={"Left / Right","Change"};
-    if(confirm) footer[hintCount++]={"A",confirm};
-    footer[hintCount++]={"X","Info"};
-    if(onOption&&canResetOption(S_launcher[sel])) footer[hintCount++]={"Y","Reset"};
-    footer[hintCount++]={"B","Back"};
-    drawFooterHints(footer,hintCount,SH-26);
-    drawFadeIn(); SDL_RenderPresent(g_ren); waitForNextFrame();
+    drawPage(); SDL_RenderPresent(g_ren); waitForNextFrame();
   }
 }
 
@@ -4997,6 +5091,20 @@ static void gameSourcesScreen() {
     bool rebuild=false;
     while(!rebuild){
       if(!beginUiFrame()) return;
+      const auto drawPage = [&] {
+        clearUiBackground();
+        drawLocalizedHeader("Game folders",uiText("All folders are scanned by NetherSX2").c_str());
+        const int shownRows=std::max(1,std::min(vis,n-top));
+        glassPanel(44,listY-10,SW-88,shownRows*rowH+18);
+        for(int row=0;row<vis&&top+row<n;row++){
+          int index=top+row,y=listY+row*rowH; bool current=index==sel;
+          if(current) drawRowHighlight(56,y,SW-112,rowH-4);
+          std::string label=index==0?("[ "+uiText("Add game folder")+" ]"):sources[index-1];
+          drawText(g_font,82,y+(rowH-fontHeight(g_font))/2,
+                   ellipsizedText(g_font,label,SW-170).c_str(),current?COL_VAL:(index==0?COL_HI:COL_TXT));
+        }
+        drawSettingsFooter("A  Select       B  Back");
+      };
       SDL_Event event; navRepeat();
       while(pollUiEvent(event)){
         pumpStick(event); int tx=0,ty=0; TouchKind touch=touchFeed(event,&tx,&ty);
@@ -5025,7 +5133,7 @@ static void gameSourcesScreen() {
             }
           } else {
             const char *actions[]={"Change folder","Move up","Move down","Remove"};
-            int action=dropdown("Game folder",actions,4,0,true,true); size_t index=(size_t)(sel-1);
+            int action=dropdown({{56,listY+(sel-top)*rowH,SW-112,rowH},drawPage},actions,4,-1,true); size_t index=(size_t)(sel-1);
             if(action==0){
               std::string selected=browseFolder(sources[index]);
               if(!selected.empty()){
@@ -5046,18 +5154,7 @@ static void gameSourcesScreen() {
         if(sel>=top+vis) top=sel-vis+1;
       }
       if(rebuild) break;
-      clearUiBackground();
-      drawLocalizedHeader("Game folders",uiText("All folders are scanned by NetherSX2").c_str());
-      const int shownRows=std::max(1,std::min(vis,n-top));
-      glassPanel(44,listY-10,SW-88,shownRows*rowH+18);
-      for(int row=0;row<vis&&top+row<n;row++){
-        int index=top+row,y=listY+row*rowH; bool current=index==sel;
-        if(current) drawRowHighlight(56,y,SW-112,rowH-4);
-        std::string label=index==0?("[ "+uiText("Add game folder")+" ]"):sources[index-1];
-        drawText(g_font,82,y+(rowH-fontHeight(g_font))/2,
-                 ellipsizedText(g_font,label,SW-170).c_str(),current?COL_VAL:(index==0?COL_HI:COL_TXT));
-      }
-      drawSettingsFooter("A  Select       B  Back");
+      drawPage();
       SDL_RenderPresent(g_ren); waitForNextFrame();
     }
   }
@@ -5215,7 +5312,9 @@ static void runCheatSettings(Game &game,uint32_t crc) {
         const NxCheatEntry &entry=cheats.entries[index];
         const char *state=!entry.enabled_count?"Off":(entry.enabled_count==entry.patch_count?"On":"Mixed");
         drawSettingsRowText(entry.name,tr(state),slot,colW,labelX,valX,current,
-                            current?COL_VAL:COL_TXT,current?COL_VAL:COL_DIM,false,rowH);
+                            current?COL_VAL:COL_TXT,current?COL_VAL:COL_DIM,false,rowH,
+                            entry.enabled_count && entry.enabled_count!=entry.patch_count?
+                              RowSwitch::None:rowSwitch(entry.enabled_count!=0));
       }
     }
     // Status notes share one sized panel so they read like the rest of the UI
@@ -5390,10 +5489,13 @@ static void retroAchievementsScreen() {
                                       loggedIn?"Change account":"Sign in","Sign out","Back"};
     const char *values[RA_ROW_COUNT]={
       loggedIn?storeGet(g_global,"Achievements/Username",""):"Not signed in",
-      enabled?"On":"Off",
-      !strcmp(storeGet(g_global,"Achievements/RichPresence","true"),"true")?"On":"Off",
-      !strcmp(storeGet(g_global,"Achievements/Notifications","true"),"true")?"On":"Off",
+      "","","",
       ">",loggedIn?">":"Unavailable","<"
+    };
+    const bool toggles[]={
+      enabled,
+      !strcmp(storeGet(g_global,"Achievements/RichPresence","true"),"true"),
+      !strcmp(storeGet(g_global,"Achievements/Notifications","true"),"true")
     };
     for(int row=0;row<RA_ROW_COUNT;row++){
       const int slot=y0+row*rowH;
@@ -5401,7 +5503,9 @@ static void retroAchievementsScreen() {
       const bool available=row!=RA_SIGN_OUT||loggedIn;
       drawSettingsRowText(tr(labels[row]),values[row],slot,colW,labelX,valX,current,
                           current&&available?COL_VAL:(available?COL_TXT:COL_DIM),
-                          current&&available?COL_VAL:COL_DIM,false,rowH);
+                          current&&available?COL_VAL:COL_DIM,false,rowH,
+                          row>=RA_ENABLED&&row<=RA_NOTIFICATIONS?
+                            rowSwitch(toggles[row-RA_ENABLED]):RowSwitch::None);
     }
     // "Sign out" is inert until an account is signed in, and Left / Right only
     // moves the three On/Off rows.
@@ -6075,7 +6179,7 @@ static int chooseCoverArtwork(const std::vector<GridDbArtwork> &artworks,const c
   }
 }
 
-static void downloadCover(Game &g) {
+static void downloadCover(Game &g,const DropdownAnchor &anchor) {
   std::string key=storeGet(g_global,"Wrapper/SteamGridDBKey","");
   if(key.empty()){
     char buffer[128];
@@ -6095,7 +6199,7 @@ static void downloadCover(Game &g) {
     for(const auto &match:matches) labels.push_back(match.name);
     std::vector<const char*> names; names.reserve(labels.size());
     for(const auto &label:labels) names.push_back(label.c_str());
-    int gameIndex=dropdown("Choose matching title",names.data(),(int)names.size(),-1,true,false);
+    int gameIndex=dropdown(anchor,names.data(),(int)names.size(),-1);
     if(gameIndex<0) return;
     if(gameIndex==0){
       char custom[256];
@@ -6221,6 +6325,23 @@ static void coverSettings(Game &g) {
   beginScreenFx();
   for(;;){
     if(!beginUiFrame())return;
+    const auto drawPage = [&] {
+      clearUiBackground();drawLocalizedHeader("Cover settings",g.title.c_str());
+      drawGamePreview(g,layout.preview);
+      for(int index=0;index<2;index++){
+        const SDL_Rect &card=cards[index];const bool current=index==selection;
+        glassPanel(card.x,card.y,card.w,card.h);
+        if(current)drawRowHighlight(card.x+8,card.y+8,card.w-16,card.h-16);
+        const int x=card.x+28,width=card.w-56;
+        drawText(g_font_sm,x,card.y+24,tr(kinds[index]),COL_HI);
+        drawScrollTextL(g_font,x,card.y+62,width,tr(titles[index]),current?COL_VAL:COL_TXT);
+        drawWrapped(g_font_sm,x,card.y+112,width,fontHeight(g_font_sm)+7,
+                    std::max(1,(card.h-132)/(fontHeight(g_font_sm)+7)),tr(descriptions[index]),COL_DIM);
+      }
+      if(hasCustom){FootItem hints[]={{"A","Choose"},{"Y","Remove custom cover"},{"B","Back"}};drawFooterHints(hints,3,SH-26);}
+      else{FootItem hints[]={{"A","Choose"},{"B","Back"}};drawFooterHints(hints,2,SH-26);}
+      drawFadeIn();
+    };
     SDL_Event event;navRepeat();
     while(pollUiEvent(event)){
       pumpStick(event);int tx=0,ty=0;TouchKind touch=touchFeed(event,&tx,&ty);bool choose=false;
@@ -6232,23 +6353,10 @@ static void coverSettings(Game &g) {
         else if(event.cbutton.button==SDL_CONTROLLER_BUTTON_X&&hasCustom){removeCustom();hasCustom=regularFileExists(existingCoverPath(g));beginScreenFx();}
         else if(event.cbutton.button==BTN_CANCEL)return;
       }
-      if(choose){if(selection==0)downloadCover(g);else importCoverFromFile(g);hasCustom=regularFileExists(existingCoverPath(g));beginScreenFx();}
+      if(choose){if(selection==0)downloadCover(g,{cards[0],drawPage});else importCoverFromFile(g);hasCustom=regularFileExists(existingCoverPath(g));beginScreenFx();}
     }
-    clearUiBackground();drawLocalizedHeader("Cover settings",g.title.c_str());
-    drawGamePreview(g,layout.preview);
-    for(int index=0;index<2;index++){
-      const SDL_Rect &card=cards[index];const bool current=index==selection;
-      glassPanel(card.x,card.y,card.w,card.h);
-      if(current)drawRowHighlight(card.x+8,card.y+8,card.w-16,card.h-16);
-      const int x=card.x+28,width=card.w-56;
-      drawText(g_font_sm,x,card.y+24,tr(kinds[index]),COL_HI);
-      drawScrollTextL(g_font,x,card.y+62,width,tr(titles[index]),current?COL_VAL:COL_TXT);
-      drawWrapped(g_font_sm,x,card.y+112,width,fontHeight(g_font_sm)+7,
-                  std::max(1,(card.h-132)/(fontHeight(g_font_sm)+7)),tr(descriptions[index]),COL_DIM);
-    }
-    if(hasCustom){FootItem hints[]={{"A","Choose"},{"Y","Remove custom cover"},{"B","Back"}};drawFooterHints(hints,3,SH-26);}
-    else{FootItem hints[]={{"A","Choose"},{"B","Back"}};drawFooterHints(hints,2,SH-26);}
-    drawFadeIn();SDL_RenderPresent(g_ren);waitForNextFrame();
+    drawPage();
+    SDL_RenderPresent(g_ren);waitForNextFrame();
   }
 }
 
@@ -6574,9 +6682,9 @@ static void drawGameMenu(Game &game,int selection){
     const bool current=index==selection;
     const bool submenu=index==1||index==3||index==4;
     const SDL_Color color=index==GAME_MENU_COUNT-1?(SDL_Color){238,135,135,255}:(current?COL_VAL:COL_TXT);
-    drawSettingsRowText(tr(GAME_MENU_ITEMS[index]),index==5?(g_favorites.count(game.key)?tr("Yes"):tr("No")):(submenu?">":""),layout.rowY(index),menu.w,
+    drawSettingsRowText(tr(GAME_MENU_ITEMS[index]),submenu?">":"",layout.rowY(index),menu.w,
                         menu.x+24,menu.x+menu.w-24,current,color,current?COL_VAL:COL_DIM,false,
-                        layout.rowHeight);
+                        layout.rowHeight,index==5?rowSwitch(g_favorites.count(game.key)!=0):RowSwitch::None);
   }
   FootItem footer[]={{"A",selection==0?"Launch":"Select"},{"B","Back"}};
   drawFooterHints(footer,2,SH-26);
