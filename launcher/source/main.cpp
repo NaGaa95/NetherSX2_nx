@@ -1903,22 +1903,30 @@ static bool pollUiEvent(SDL_Event &event) {
   }
 }
 
-static bool frameNeedsAnimation()
+// Animation other than the theme's background: fades, scrolling text, interaction, navigation, touch.
+static bool frameNeedsForegroundAnimation()
 {
   const Uint32 now=SDL_GetTicks();
   const bool fade=g_uiAnimations&&g_fxT&&now-g_fxT<180;
   const bool interaction=g_interactionAnimationUntil&&
                          !SDL_TICKS_PASSED(now,g_interactionAnimationUntil);
-  return (g_uiAnimations&&hasAnimatedBackground())||fade||g_frameHasScrollingText||
-         interaction||g_navHeld||g_touch.active;
+  return fade||g_frameHasScrollingText||interaction||g_navHeld||g_touch.active;
+}
+
+static bool frameNeedsAnimation()
+{
+  return (g_uiAnimations&&hasAnimatedBackground())||frameNeedsForegroundAnimation();
 }
 
 static void waitForNextFrame(bool forceAnimation)
 {
   if(g_exitRequested) return;
   const bool animate=forceAnimation||frameNeedsAnimation();
+  // Only the background moves: 30 FPS is enough for it (instead of the display's 120 Hz handheld).
+  const bool backgroundOnly=animate&&!forceAnimation&&!frameNeedsForegroundAnimation();
+  const Uint32 frameInterval=backgroundOnly?33:16;
   // The present already blocked on the display; do not sleep on top of it.
-  if(animate&&g_presentVsync) return;
+  if(animate&&g_presentVsync&&!backgroundOnly) return;
   if(!animate){
     g_nextFrameDeadline=0;
     for(;;){
@@ -1941,13 +1949,13 @@ static void waitForNextFrame(bool forceAnimation)
   }
   const Uint32 now=SDL_GetTicks();
   if(!g_nextFrameDeadline||SDL_TICKS_PASSED(now,g_nextFrameDeadline+64))
-    g_nextFrameDeadline=now+16;
+    g_nextFrameDeadline=now+frameInterval;
   int timeout=SDL_TICKS_PASSED(now,g_nextFrameDeadline)?0:(int)(g_nextFrameDeadline-now);
   SDL_Event event{};
   if(timeout>0&&SDL_WaitEventTimeout(&event,timeout))
     g_waitedEvents.push_back(event);
   const Uint32 after=SDL_GetTicks();
-  do g_nextFrameDeadline+=16; while(SDL_TICKS_PASSED(after,g_nextFrameDeadline));
+  do g_nextFrameDeadline+=frameInterval; while(SDL_TICKS_PASSED(after,g_nextFrameDeadline));
 }
 
 static void navRepeat(){
