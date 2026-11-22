@@ -6776,7 +6776,7 @@ static int perGameMenu(Game &g, SDL_GameController *pad) {
             if(!g_favorites.erase(g.key)) g_favorites.insert(g.key);
             saveLibraryOrganization(); rebuildVisibleGames(); beginScreenFx();
           }
-          else if(sel==6){
+          else if(sel==6&&confirmBoxStatic("Clear game settings?",{"This game's settings return to the global settings."})){
             g_game.kv.clear(); remove(gp.c_str());
             if(!g.pathKey.empty()) remove(pathGp.c_str());
             if(g.legacyUnique&&!g.legacyKey.empty()) remove(legacyGp.c_str());
