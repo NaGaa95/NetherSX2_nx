@@ -6198,6 +6198,13 @@ static void downloadCover(Game &g,const DropdownAnchor &anchor) {
     std::atomic_bool cancel{false}; int result=GRIDDB_NO_NET;
     runBusyTask("Searching SteamGridDB",query,[&]{ result=griddb_search_games(key,query,matches,&cancel); },&cancel);
     if(cancel.load(std::memory_order_acquire)) return;
+    if(result==GRIDDB_NO_KEY){
+      // As in the other ports' launchers: ask for the key again, then search again.
+      char buffer[128];
+      if(!promptText("SteamGridDB API key rejected",key.c_str(),buffer,sizeof(buffer))||!*buffer) return;
+      key=buffer; storeSet(g_global,"Wrapper/SteamGridDBKey",buffer); storeSave(g_global,LAUNCHER_INI);
+      continue;
+    }
     if(result!=GRIDDB_OK&&result!=GRIDDB_NOT_FOUND){ modalMessage(uiText("Cover search failed").c_str(),{gridDbErrorText(result)}); return; }
     std::vector<std::string> labels={"Custom search..."};
     for(const auto &match:matches) labels.push_back(match.name);
