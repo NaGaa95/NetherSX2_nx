@@ -6015,7 +6015,9 @@ static bool biosPresent() {
   while ((e = readdir(d))) {
     if (e->d_name[0] == '.') continue;
     struct stat st;
-    if (stat((std::string(BIOS_DIR) + "/" + e->d_name).c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+    // A PS2 BIOS dump is 4 MiB or more (not a readme, or a PS1 BIOS).
+    if (stat((std::string(BIOS_DIR) + "/" + e->d_name).c_str(), &st) == 0 && S_ISREG(st.st_mode) &&
+        st.st_size >= 4*1024*1024) {
       found = true; break;
     }
   }
