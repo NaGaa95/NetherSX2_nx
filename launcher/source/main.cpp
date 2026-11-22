@@ -343,11 +343,8 @@ static bool syncRetroAchievementsToEmulatorConfig() {
 }
 
 static const char *iniGet(const char *key, const char *def) {
-  if (g_active == &g_game) {
-    for (auto &e : g_game.kv)   if (e.k == key) return e.v.c_str();
-    for (auto &e : g_global.kv) if (e.k == key) return e.v.c_str();
-    return def;
-  }
+  if (g_active == &g_game)
+    return storeHas(g_game,key) ? storeGet(g_game,key,def) : storeGet(g_global,key,def);
   return storeGet(*g_active, key, def);
 }
 static void iniSet(const char *key, const char *val) { storeSet(*g_active, key, val); }
