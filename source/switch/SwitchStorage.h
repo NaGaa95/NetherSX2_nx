@@ -77,7 +77,7 @@ std::string ResolveUsbPath(const std::string& id);
 bool SafelyEjectUsb(const std::string& id, std::string* error = nullptr);
 
 // A connection that drops is made again in the background, at once, then
-// after 5 to 60 s.
+// after 5 to 40 s, then every 60 s.
 bool MountSmb(const SmbShare& share, std::string* error = nullptr,
               const std::atomic_bool* cancel = nullptr);
 // Returns at once: the connection is closed in the background.

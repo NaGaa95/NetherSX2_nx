@@ -1708,8 +1708,8 @@ bool ReplaceLostConnection(SmbMount* mount)
 }
 
 // A dropped connection (a failed request, or an echo to an idle share every
-// 30 s) is made again at once, then after 5, 10, 20, 40 and 60 s; after that
-// the share stays Failed until it is connected again by hand.
+// 30 s) is made again at once, then after 5, 10, 20 and 40 s, then every 60 s:
+// a game playing from the share has no other way to get it back.
 void KeeperLoop()
 {
   struct Retry
@@ -1775,8 +1775,7 @@ void KeeperLoop()
         retry = retries.erase(retry);
         continue;
       }
-      if (retry->tries > static_cast<int>(std::size(DELAYS)) ||
-          std::chrono::steady_clock::now() < retry->next)
+      if (std::chrono::steady_clock::now() < retry->next)
       {
         ++retry;
         continue;
@@ -1789,9 +1788,11 @@ void KeeperLoop()
         retry = retries.erase(retry);
         continue;
       }
-      if (retry->tries < static_cast<int>(std::size(DELAYS)))
-        retry->next = std::chrono::steady_clock::now() + std::chrono::seconds(DELAYS[retry->tries]);
-      ++retry->tries;
+      const int last = static_cast<int>(std::size(DELAYS)) - 1;
+      retry->next = std::chrono::steady_clock::now() +
+                    std::chrono::seconds(DELAYS[std::min(retry->tries, last)]);
+      if (retry->tries < last)
+        ++retry->tries;
       ++retry;
     }
     mounts.clear();
