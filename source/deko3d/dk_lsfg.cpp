@@ -235,8 +235,8 @@ void lsfg_shutdown() {
 void lsfg_prepare() {
   lsfg_shutdown();
   if (!prefs_get_bool("Wrapper/LSFGEnabled", false)) return;
-  const char *path = DATA_ROOT "/lsfg/Lossless.dll";
-  FILE *file = fopen(path, "rb");
+  FILE *file = fopen(LSFG_SHARED_DLL_PATH, "rb");
+  if (!file) file = fopen(LSFG_DLL_PATH, "rb");
   if (!file) return;
   fseek(file, 0, SEEK_END);
   const long size = ftell(file);

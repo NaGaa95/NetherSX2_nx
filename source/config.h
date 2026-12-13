@@ -38,6 +38,9 @@
 #define CACHE_DIR      DATA_ROOT "/cache"
 #define PREFS_NAME     "nethersx2.ini"
 #define PREFS_PATH     DATA_ROOT "/" PREFS_NAME
+// Lossless.dll: the folder homebrew share first, then NetherSX2's own.
+#define LSFG_SHARED_DLL_PATH "/config/lsfg/Lossless.dll"
+#define LSFG_DLL_PATH        DATA_ROOT "/lsfg/Lossless.dll"
 
 // Default boot disc if prefs (EmuCore/DiscPath) don't override it.
 #define DEFAULT_DISC_PATH DATA_ROOT "/game.iso"

@@ -190,16 +190,16 @@ void vk_lsfg_request_enabled(int enabled) {
   __atomic_store_n(&lsfg_enabled_requested, enabled != 0, __ATOMIC_RELEASE);
 }
 
-static const char *lsfg_dll_path(void) {
-  return DATA_ROOT "/lsfg/Lossless.dll";
-}
-
 static int file_readable(const char *path) {
   if (!path || !path[0]) return 0;
   FILE *f = fopen(path, "rb");
   if (!f) return 0;
   fclose(f);
   return 1;
+}
+
+static const char *lsfg_dll_path(void) {
+  return file_readable(LSFG_SHARED_DLL_PATH) ? LSFG_SHARED_DLL_PATH : LSFG_DLL_PATH;
 }
 
 static void lsfg_destroy_runtime(void) {

@@ -62,6 +62,8 @@ static const char *RESOURCES_DIR = "sdmc:/switch/nethersx2/resources";
 static const char *LSFG_DIR = "sdmc:/switch/nethersx2/lsfg";
 static const char *EMU_HOST_DIR = "sdmc:/switch/nethersx2/.emu";
 static const char *LSFG_DLL_FILE = "sdmc:/switch/nethersx2/lsfg/Lossless.dll";
+// The folder homebrew with frame generation share: looked in first.
+static const char *LSFG_SHARED_DLL_FILE = "sdmc:/config/lsfg/Lossless.dll";
 static const char *LAUNCHER_NRO = "sdmc:/switch/NetherSX2.nro";
 static std::string g_launcherNroPath = LAUNCHER_NRO;
 
@@ -169,13 +171,21 @@ static int allowedCpuCores() {
   return cores ? cores : 3;
 }
 
+// A Lossless.dll in NetherSX2's own folder moves to the shared one, unless one is there already.
+static void shareLsfgDll() {
+  if(regularFileExists(LSFG_SHARED_DLL_FILE)||!regularFileExists(LSFG_DLL_FILE)) return;
+  mkdir("sdmc:/config",0777);
+  mkdir("sdmc:/config/lsfg",0777);
+  if(rename(LSFG_DLL_FILE,LSFG_SHARED_DLL_FILE)==0) rmdir(LSFG_DIR);
+}
+
 // Checked at most once a second: the settings screens ask every frame.
 static bool lsfgDllInstalled() {
   static bool installed=false;
   static Uint32 checked=0;
   const Uint32 now=SDL_GetTicks();
   if(!checked||now-checked>=1000){
-    installed=regularFileExists(LSFG_DLL_FILE);
+    installed=regularFileExists(LSFG_SHARED_DLL_FILE)||regularFileExists(LSFG_DLL_FILE);
     checked=now?now:1;
   }
   return installed;
@@ -886,7 +896,7 @@ static SettingHelpInfo settingHelpFor(const Opt &option) {
       return {"Settings group","Contains the frame limiter, normal/turbo/slow-motion targets, and the base NTSC/PAL video rates. Changing base video timing can affect game logic."};
   }
   if(option.type==OT_STATUS)
-    return {"Required component","Shows whether Lossless.dll is installed in NetherSX2_nx's fixed frame-generation folder. LSFG options cannot be enabled while it is missing."};
+    return {"Required component","Shows whether Lossless.dll is installed in sdmc:/config/lsfg/. LSFG options cannot be enabled while it is missing."};
   return {"Setting","Changes this launcher or emulator option. Use the default value when troubleshooting an unexpected game-specific problem."};
 }
 
@@ -7579,8 +7589,9 @@ int main(int argc, char **argv){
 
   g_griddbReady=griddb_global_init();
   if(!g_griddbReady&&R_SUCCEEDED(socketInitializeDefault())) g_storageSocketReady=true;
-  const char *directories[]={"sdmc:/switch",DATA_DIR,EMU_HOST_DIR,COVERS_DIR,CORES_DIR,GAMECFG_DIR,GAMECRC_DIR,CHEATS_DIR,TEXTURES_DIR,DEF_GAMEDIR,BIOS_DIR,RESOURCES_DIR,LSFG_DIR};
+  const char *directories[]={"sdmc:/switch",DATA_DIR,EMU_HOST_DIR,COVERS_DIR,CORES_DIR,GAMECFG_DIR,GAMECRC_DIR,CHEATS_DIR,TEXTURES_DIR,DEF_GAMEDIR,BIOS_DIR,RESOURCES_DIR};
   for(const char *directory:directories) if(!ensureDirectory(directory)) return startupFailure("Could not create the NetherSX2 data directories.");
+  shareLsfgDll();
   migrateLegacyEmuHosts();
   if(!updateRecoveryOk)
     modalMessage(uiText("Update recovery failed").c_str(),{updateRecoveryError,uiText("The installed launcher was left unchanged.")});
