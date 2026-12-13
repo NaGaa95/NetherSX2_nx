@@ -61,10 +61,10 @@ using UsbStatusCallback = void (*)(void* user_data);
 bool InitializeUsb(std::string* error = nullptr);
 bool IsUsbInitialized();
 std::uint64_t UsbStatusGeneration();
-// Registers a lightweight wake callback for USB topology changes. The callback
-// runs on the libusbhsfs notification thread and must not block. Passing null
-// unregisters it; when this function returns, an old callback is no longer in
-// flight.
+// Registers a lightweight wake callback for USB topology changes and for SMB
+// shares that drop or connect again. The callback runs on a storage thread and
+// must not block. Passing null unregisters it; when this function returns, an
+// old callback is no longer in flight.
 void SetUsbStatusCallback(UsbStatusCallback callback, void* user_data = nullptr);
 // Returns the generation and volume list from one consistent callback snapshot.
 // Diff Location::id against the previous snapshot for targeted hotplug updates.
@@ -76,9 +76,13 @@ std::string ResolveUsbPath(const std::string& id);
 // stops its logical units. The disk may be unplugged after this returns true.
 bool SafelyEjectUsb(const std::string& id, std::string* error = nullptr);
 
+// A connection that drops is made again in the background, at once, then
+// after 5 to 60 s.
 bool MountSmb(const SmbShare& share, std::string* error = nullptr,
               const std::atomic_bool* cancel = nullptr);
+// Returns at once: the connection is closed in the background.
 bool UnmountSmb(const std::string& id);
+// False for a share whose connection dropped.
 bool IsSmbMounted(const std::string& id);
 SmbConnectionState GetSmbConnectionState(const std::string& id);
 bool ReconnectSmb(const std::string& id, std::string* error = nullptr,
