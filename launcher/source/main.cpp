@@ -442,6 +442,7 @@ static const Choice C_launcherLanguage[] = {
 static const Choice C_launcherTheme[] = { {"PS2","animated"}, {"Classic","classic"} };
 static const Choice C_gridColumns[] = { {"3","3"}, {"4","4"}, {"5","5"}, {"6","6"}, {"7","7"}, {"8","8"} };
 static const Choice C_gridRows[] = { {"1","1"}, {"2","2"}, {"3","3"} };
+static const Choice C_startPage[] = { {"Recent","recent"}, {"All games","all"}, {"Favorites","favorites"} };
 
 enum { SCR_GRAPHICS, SCR_ENHANCE, SCR_FRAMEGEN, SCR_AUDIO, SCR_EMU, SCR_ADVANCED, SCR_GAMEFIXES, SCR_FRAMERATE, SCR_NETWORK, SCR_CONTROLLER, SCR_COUNT };
 
@@ -595,6 +596,7 @@ static const Opt S_framerate[] = {
 static const Opt S_launcher[] = {
   O_CHOICE("Language",          "Wrapper/Language",       C_launcherLanguage, "system"),
   O_CHOICE("Theme",             "Wrapper/Theme",          C_launcherTheme, "animated"),
+  O_CHOICE("Start page",        "Wrapper/StartPage",      C_startPage,     "recent"),
   O_CHOICE("Games per row",     "Wrapper/GridColumns",    C_gridColumns,   "6"),
   O_CHOICE("Rows per page",     "Wrapper/GridRows",       C_gridRows,      "2"),
   O_CHOICE("Show game titles",  "Wrapper/ShowGameTitles", C_bool,          "true"),
@@ -855,6 +857,8 @@ static const SettingHelpEntry SETTING_HELP[] = {
 
   {"Wrapper/Theme", "Launcher appearance",
    "Changes the launcher background and visual style. It does not affect gameplay rendering or performance inside the emulator."},
+  {"Wrapper/StartPage", "Library layout",
+   "Chooses the tab the launcher opens on. The game you played last is selected."},
   {"Wrapper/GridColumns", "Library layout",
    "Sets how many game covers appear across each library row. More columns make each cover smaller."},
   {"Wrapper/GridRows", "Library layout",
@@ -1790,7 +1794,10 @@ static void loadLibraryOrganization(){
     const char *id=storeGet(g_global,("Library/Favorite"+std::to_string(index)).c_str(),"");
     if(*id) g_favorites.insert(id);
   }
-  g_libraryView=LibraryView::Recent;
+  const char *start=storeGet(g_global,"Wrapper/StartPage","recent");
+  g_libraryView=!strcmp(start,"all")?LibraryView::All:!strcmp(start,"favorites")?LibraryView::Favorites:LibraryView::Recent;
+  g_libraryTabOpen={0,0,0};
+  g_libraryTabOpen[(int)g_libraryView]=1;
 }
 
 static void saveLibraryOrganization(){
@@ -1819,6 +1826,15 @@ static void rebuildVisibleGames(){
 static Game *visibleGame(int index)
 {
   return index>=0&&index<(int)g_visibleGames.size()?&g_games[g_visibleGames[index]]:nullptr;
+}
+
+// Where the cursor starts: on the game played last.
+static int lastPlayedIndex()
+{
+  int best=0;
+  for(int index=1;index<(int)g_visibleGames.size();index++)
+    if(g_games[g_visibleGames[index]].played>g_games[g_visibleGames[best]].played) best=index;
+  return best;
 }
 
 // Maps a stable game key back to its row in the current visible order, so a
@@ -4593,10 +4609,14 @@ static std::string launcherUpdateStatusText() {
   return std::string("Installed ")+installedReleaseTag();
 }
 
+// A tap on the Check for Updates button arrives as this made-up controller button.
+static constexpr int UPDATE_BUTTON_TAP=SDL_CONTROLLER_BUTTON_MAX;
+
 static void launcherSettingsScreen() {
   static int sel=0;
   const int optionCount=(int)(sizeof(S_launcher)/sizeof(Opt));
-  const int updateRow=optionCount,count=optionCount+1;
+  // Check for Updates is a button below the rows.
+  const int keyRow=optionCount,updateRow=optionCount+1,count=optionCount+2;
   const bool originalShowBios=strcmp(storeGet(g_global,"Wrapper/ShowPS2BIOS","true"),"false")!=0;
   auto applyChange=[&](){
     setLauncherLanguage(storeGet(g_global,"Wrapper/Language","system"));
@@ -4612,12 +4632,24 @@ static void launcherSettingsScreen() {
   ui::List list;
   const auto row=[&](int index){
     if(index<optionCount) return optionRow(S_launcher[index]);
-    ui::Row item; item.label=tr("Check for Updates"); item.value=launcherUpdateStatusText(); item.kind=ui::Row::Opens;
+    ui::Row item; item.kind=ui::Row::Opens;
+    item.label=tr("SteamGridDB API key");
+    item.value=tr(storeGet(g_global,"Wrapper/SteamGridDBKey","")[0]?"Configured":"Not configured");
     return item;
   };
+  SDL_FRect button{};
   const PageScope page([&]{
-    list.Layout(drawPageFrame(tr("Launcher")),count,{{0,""},{updateRow,""}},true);
+    const SDL_FRect panel=drawPageFrame(tr("Launcher"));
+    constexpr float buttonHeight=58,statusHeight=34;
+    list.Layout({panel.x,panel.y,panel.w,panel.h-buttonHeight-statusHeight-20},keyRow+1);
     drawRows(list,sel,row);
+    const SDL_FRect &rows=list.PanelRect();
+    const float width=std::min(500.f,panel.w-40);
+    button={panel.x+(panel.w-width)/2,rows.y+rows.h+20,width,buttonHeight};
+    const bool selected=sel==updateRow&&!(g_rail&&g_rail->focused);
+    ui::Round(button,14,ui::TILE);
+    ui::Button(button,tr("Check for Updates"),selected);
+    ui::Line({panel.x,button.y+buttonHeight+6,panel.w,statusHeight-6},launcherUpdateStatusText(),17,selected?ui::INK:ui::SOFT,0);
   });
   for(;;){
     if(!beginUiFrame()||railLeaving()){ finish(); return; }
@@ -4626,23 +4658,44 @@ static void launcherSettingsScreen() {
       const RowInput input=rowInput(event,list,count,sel,row);
       if(input.kind==RowInput::Back){ finish(); return; }
       const bool onOption=sel<optionCount;
-      if(input.kind==RowInput::Step&&onOption){ optAdjust(S_launcher[sel],input.value); applyChange(); }
+      if(input.kind==RowInput::Button&&input.value==UPDATE_BUTTON_TAP){
+        sel=updateRow;
+        uiAudioPlay(UiSound::Confirm);
+        runUpdateScreen();
+      }
+      else if(input.kind==RowInput::Step&&onOption){ optAdjust(S_launcher[sel],input.value); applyChange(); }
       else if(input.kind==RowInput::Choose){
-        if(!onOption) runUpdateScreen();
+        if(sel==updateRow) runUpdateScreen();
+        else if(sel==keyRow){
+          char key[128];
+          const std::string current=storeGet(g_global,"Wrapper/SteamGridDBKey","");
+          if(promptTextMode(tr("SteamGridDB API key"),current.c_str(),key,sizeof(key),true,true)){
+            storeSet(g_global,"Wrapper/SteamGridDBKey",trim(key).c_str());
+            storeSave(g_global,LAUNCHER_INI);
+          }
+        }
         else { optActivate(S_launcher[sel],list.RowRect(sel)); applyChange(); }
       } else if(input.kind==RowInput::Button&&input.value==BTN_X){
         if(onOption) showOptionHelp("Launcher",S_launcher[sel],"Launcher setting");
+        else if(sel==keyRow) showHelpCard("Launcher","SteamGridDB API key","Online account",
+          "Stores the API key used to search and download game covers, Classic backgrounds and shortcut icons. Select this row again to replace an incorrect key.",nullptr,"Launcher setting");
         else showHelpCard("Launcher","Check for Updates","Verified launcher update",
                           "Checks the latest published NetherSX2_nx GitHub release, verifies its SHA-256 digest and NRO structure, then safely replaces this launcher with rollback recovery.",
                           nullptr,"Launcher action");
       } else if(input.kind==RowInput::Button&&input.value==BTN_Y&&onOption&&resetOption(S_launcher[sel])){
         applyChange();
         toast(tr("Setting reset to default"));
+      } else if(input.kind==RowInput::Button&&input.value==BTN_Y&&sel==keyRow){
+        storeRemove(g_global,"Wrapper/SteamGridDBKey");storeSave(g_global,LAUNCHER_INI);
+        toast(tr("Setting reset to default"));
       }
     }
     g_page();
     if(sel<optionCount) drawPageHints(optionHints(S_launcher[sel]));
+    else if(sel==keyRow&&storeGet(g_global,"Wrapper/SteamGridDBKey","")[0])
+      drawPageHints({{"A","Open"},{"X","Info"},{"Y","Reset"},{"B","Back"}});
     else drawPageHints({{"A","Open"},{"X","Info"},{"B","Back"}});
+    g_footHits.push_back({button,UPDATE_BUTTON_TAP});
     drawFadeIn(); SDL_RenderPresent(g_ren); waitForNextFrame();
   }
 }
@@ -6848,7 +6901,7 @@ int main(int argc, char **argv){
       std::string selectedKey;
       if(keepLibrarySelection) if(Game *selected=visibleGame(sel)) selectedKey=selected->key;
       pumpGameScan();
-      sel=visibleIndexForKey(selectedKey);
+      sel=selectedKey.empty()&&!keepLibrarySelection?lastPlayedIndex():visibleIndexForKey(selectedKey);
     }
     if(pumpUsbInitialization()){
       usbGeneration=SwitchStorage::UsbStatusGeneration();
