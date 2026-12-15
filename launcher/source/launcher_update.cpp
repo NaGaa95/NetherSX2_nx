@@ -39,14 +39,25 @@ namespace
 	constexpr std::uint64_t kMinimumNroSize = 1024 * 1024;
 	constexpr std::uint64_t kMaximumNroSize = 512ULL * 1024 * 1024;
 
+	// A repository's latest GitHub release and the NRO asset taken from it.
+	struct ReleaseSource
+	{
+		const char* latestUrl;
+		const char* assetPrefix;
+		const char* assetName; // in lower case
+		bool anyNro;           // falls back to the first other NRO asset
+	};
+	constexpr ReleaseSource kLauncherSource{kLatestReleaseUrl, kReleaseAssetPrefix, "nethersx2.nro", true};
+	constexpr ReleaseSource kArmsx2Source{"https://api.github.com/repos/NaGaa95/ARMSX2-nx/releases/latest",
+		"https://github.com/NaGaa95/ARMSX2-nx/releases/download/", "armsx2-nx.nro", false};
+	constexpr char kArmsx2Path[] = "sdmc:/switch/armsx2-nx/armsx2-nx.nro";
+
 	std::mutex s_mutex;
 	std::thread s_worker;
 	LauncherUpdateState s_state{LauncherUpdateState::Idle};
 	LauncherReleaseInfo s_release;
 	std::string s_error;
-	std::atomic_bool s_cancel{false};
-	std::atomic_uint64_t s_downloaded{0};
-	std::atomic_uint64_t s_total{0};
+	LauncherTransfer s_transfer; // the launcher update's progress and cancellation
 	std::mutex s_wakeMutex;
 	LauncherUpdateWakeCallback s_wakeCallback=nullptr;
 	void *s_wakeUserData=nullptr;
@@ -274,7 +285,7 @@ namespace
 		return objects;
 	}
 
-	bool ParseRelease(const std::string& json, LauncherReleaseInfo& release, std::string& error)
+	bool ParseRelease(const std::string& json, const ReleaseSource& source, LauncherReleaseInfo& release, std::string& error)
 	{
 		if (!JsonString(json, "tag_name", release.tag) || release.tag.empty())
 		{
@@ -301,16 +312,19 @@ namespace
 				continue;
 			const std::string lowerName = Lower(name);
 			if (lowerName.size() < 4 || lowerName.substr(lowerName.size() - 4) != ".nro" ||
-				size < kMinimumNroSize || size > kMaximumNroSize || !StartsWith(url, kReleaseAssetPrefix))
+				size < kMinimumNroSize || size > kMaximumNroSize || !StartsWith(url, source.assetPrefix))
 				continue;
-			if (bestAsset < 0 || lowerName == "nethersx2.nro")
+			const bool preferred = lowerName == source.assetName;
+			if (!preferred && !source.anyNro)
+				continue;
+			if (bestAsset < 0 || preferred)
 			{
 				bestAsset = static_cast<int>(index);
 				release.assetName = std::move(name);
 				release.assetUrl = std::move(url);
 				release.assetSize = size;
 				JsonString(assets[index], "digest", release.assetDigest);
-				if (lowerName == "nethersx2.nro")
+				if (preferred)
 					break;
 			}
 		}
@@ -321,6 +335,7 @@ namespace
 	{
 		std::string data;
 		std::size_t limit{};
+		LauncherTransfer* transfer{};
 	};
 
 	size_t MemoryWrite(void* pointer, size_t size, size_t count, void* userdata)
@@ -329,18 +344,18 @@ namespace
 			return 0;
 		const size_t bytes = size * count;
 		auto& download = *static_cast<MemoryDownload*>(userdata);
-		if (s_cancel.load(std::memory_order_relaxed) || bytes > download.limit - download.data.size())
+		if (download.transfer->cancel.load(std::memory_order_relaxed) || bytes > download.limit - download.data.size())
 			return 0;
 		download.data.append(static_cast<const char*>(pointer), bytes);
 		return bytes;
 	}
 
-	int TransferProgress(void*, curl_off_t, curl_off_t, curl_off_t, curl_off_t)
+	int TransferProgress(void* transfer, curl_off_t, curl_off_t, curl_off_t, curl_off_t)
 	{
-		return s_cancel.load(std::memory_order_relaxed) ? 1 : 0;
+		return static_cast<LauncherTransfer*>(transfer)->cancel.load(std::memory_order_relaxed) ? 1 : 0;
 	}
 
-	void SetCommonCurlOptions(CURL* curl)
+	void SetCommonCurlOptions(CURL* curl, LauncherTransfer& transfer)
 	{
 		curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
 		curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 5L);
@@ -353,6 +368,7 @@ namespace
 		curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
 		curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
 		curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, TransferProgress);
+		curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &transfer);
 #if LIBCURL_VERSION_NUM >= 0x075500
 		curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "https");
 		curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "https");
@@ -362,7 +378,8 @@ namespace
 #endif
 	}
 
-	bool FetchLatestRelease(LauncherReleaseInfo& release, std::string& error)
+	bool FetchLatestRelease(const ReleaseSource& source, LauncherTransfer& transfer, LauncherReleaseInfo& release,
+		std::string& error)
 	{
 		CURL* curl = curl_easy_init();
 		if (!curl)
@@ -370,12 +387,12 @@ namespace
 			error = "Could not initialize the network request.";
 			return false;
 		}
-		MemoryDownload download{{}, kMaxReleaseResponse};
+		MemoryDownload download{{}, kMaxReleaseResponse, &transfer};
 		char curlError[CURL_ERROR_SIZE]{};
 		curl_slist* headers = nullptr;
 		headers = curl_slist_append(headers, "Accept: application/vnd.github+json");
 		headers = curl_slist_append(headers, "X-GitHub-Api-Version: 2026-03-10");
-		curl_easy_setopt(curl, CURLOPT_URL, kLatestReleaseUrl);
+		curl_easy_setopt(curl, CURLOPT_URL, source.latestUrl);
 		curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
 		curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, MemoryWrite);
 		curl_easy_setopt(curl, CURLOPT_WRITEDATA, &download);
@@ -383,14 +400,14 @@ namespace
 		curl_easy_setopt(curl, CURLOPT_MAXFILESIZE_LARGE, static_cast<curl_off_t>(kMaxReleaseResponse));
 		curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
 		curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, curlError);
-		SetCommonCurlOptions(curl);
+		SetCommonCurlOptions(curl, transfer);
 
 		const CURLcode result = curl_easy_perform(curl);
 		long responseCode = 0;
 		curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &responseCode);
 		curl_slist_free_all(headers);
 		curl_easy_cleanup(curl);
-		if (s_cancel.load(std::memory_order_relaxed))
+		if (transfer.cancel.load(std::memory_order_relaxed))
 		{
 			error = "Update check cancelled.";
 			return false;
@@ -415,7 +432,7 @@ namespace
 			error = "GitHub returned HTTP " + std::to_string(responseCode) + ".";
 			return false;
 		}
-		return ParseRelease(download.data, release, error);
+		return ParseRelease(download.data, source, release, error);
 	}
 
 	bool ParseSha256(const std::string& digest, std::array<u8, SHA256_HASH_SIZE>& output)
@@ -465,6 +482,7 @@ namespace
 		std::uint64_t written{};
 		std::uint64_t maximum{};
 		bool writeFailed{};
+		LauncherTransfer* transfer{};
 	};
 
 	size_t FileWrite(void* pointer, size_t size, size_t count, void* userdata)
@@ -473,7 +491,7 @@ namespace
 			return 0;
 		const size_t bytes = size * count;
 		auto& download = *static_cast<FileDownload*>(userdata);
-		if (s_cancel.load(std::memory_order_relaxed) || bytes > download.maximum - download.written ||
+		if (download.transfer->cancel.load(std::memory_order_relaxed) || bytes > download.maximum - download.written ||
 			std::fwrite(pointer, 1, bytes, download.file) != bytes)
 		{
 			download.writeFailed = true;
@@ -481,18 +499,20 @@ namespace
 		}
 		sha256ContextUpdate(&download.hash, pointer, bytes);
 		download.written += bytes;
-		s_downloaded.store(download.written, std::memory_order_relaxed);
+		download.transfer->downloaded.store(download.written, std::memory_order_relaxed);
 		return bytes;
 	}
 
-	int DownloadProgress(void*, curl_off_t total, curl_off_t current, curl_off_t, curl_off_t)
+	int DownloadProgress(void* data, curl_off_t total, curl_off_t current, curl_off_t, curl_off_t)
 	{
+		auto& transfer = *static_cast<LauncherTransfer*>(data);
 		if (total > 0)
-			s_total.store(static_cast<std::uint64_t>(total), std::memory_order_relaxed);
+			transfer.total.store(static_cast<std::uint64_t>(total), std::memory_order_relaxed);
 		if (current >= 0)
-			s_downloaded.store(static_cast<std::uint64_t>(current), std::memory_order_relaxed);
-		NotifyWake(true);
-		return s_cancel.load(std::memory_order_relaxed) ? 1 : 0;
+			transfer.downloaded.store(static_cast<std::uint64_t>(current), std::memory_order_relaxed);
+		if (&transfer == &s_transfer)
+			NotifyWake(true);
+		return transfer.cancel.load(std::memory_order_relaxed) ? 1 : 0;
 	}
 
 	bool HasDownloadSpace(const std::string& path, std::uint64_t size)
@@ -545,7 +565,8 @@ namespace
 		return true;
 	}
 
-	bool DownloadRelease(const LauncherReleaseInfo& release, const std::string& launcherPath, std::string& error)
+	bool DownloadRelease(const LauncherReleaseInfo& release, const std::string& launcherPath, LauncherTransfer& transfer,
+		std::string& error)
 	{
 		std::array<u8, SHA256_HASH_SIZE> expectedHash{};
 		if (!ParseSha256(release.assetDigest, expectedHash))
@@ -569,6 +590,7 @@ namespace
 		FileDownload download{};
 		download.file = file;
 		download.maximum = release.assetSize;
+		download.transfer = &transfer;
 		sha256ContextCreate(&download.hash);
 		CURL* curl = curl_easy_init();
 		if (!curl)
@@ -585,7 +607,7 @@ namespace
 		curl_easy_setopt(curl, CURLOPT_MAXFILESIZE_LARGE, static_cast<curl_off_t>(release.assetSize));
 		curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
 		curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, curlError);
-		SetCommonCurlOptions(curl);
+		SetCommonCurlOptions(curl, transfer);
 		curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, DownloadProgress);
 
 		const CURLcode result = curl_easy_perform(curl);
@@ -599,7 +621,7 @@ namespace
 			fileOk = false;
 		fsdevCommitDevice("sdmc");
 
-		if (s_cancel.load(std::memory_order_relaxed))
+		if (transfer.cancel.load(std::memory_order_relaxed))
 		{
 			std::remove(temporary.c_str());
 			error = "Update download cancelled.";
@@ -704,9 +726,9 @@ bool LauncherUpdate_StartCheck(const std::string& installedTag)
 			return false;
 	}
 	JoinWorker();
-	s_cancel.store(false, std::memory_order_relaxed);
-	s_downloaded.store(0, std::memory_order_relaxed);
-	s_total.store(0, std::memory_order_relaxed);
+	s_transfer.cancel.store(false, std::memory_order_relaxed);
+	s_transfer.downloaded.store(0, std::memory_order_relaxed);
+	s_transfer.total.store(0, std::memory_order_relaxed);
 	{
 		std::scoped_lock lock(s_mutex);
 		s_state = LauncherUpdateState::Checking;
@@ -717,13 +739,13 @@ bool LauncherUpdate_StartCheck(const std::string& installedTag)
 	s_worker = std::thread([installedTag] {
 		LauncherReleaseInfo release;
 		std::string error;
-		const bool success = FetchLatestRelease(release, error);
+		const bool success = FetchLatestRelease(kLauncherSource, s_transfer, release, error);
 		{
 			std::scoped_lock lock(s_mutex);
 			if (!success)
 			{
 				s_error = std::move(error);
-				s_state = s_cancel.load(std::memory_order_relaxed)
+				s_state = s_transfer.cancel.load(std::memory_order_relaxed)
 					? LauncherUpdateState::Cancelled : LauncherUpdateState::Error;
 			}
 			else
@@ -756,9 +778,9 @@ bool LauncherUpdate_StartDownload(const std::string& launcherPath)
 		release = s_release;
 	}
 	JoinWorker();
-	s_cancel.store(false, std::memory_order_relaxed);
-	s_downloaded.store(0, std::memory_order_relaxed);
-	s_total.store(release.assetSize, std::memory_order_relaxed);
+	s_transfer.cancel.store(false, std::memory_order_relaxed);
+	s_transfer.downloaded.store(0, std::memory_order_relaxed);
+	s_transfer.total.store(release.assetSize, std::memory_order_relaxed);
 	{
 		std::scoped_lock lock(s_mutex);
 		s_error.clear();
@@ -767,14 +789,14 @@ bool LauncherUpdate_StartDownload(const std::string& launcherPath)
 	NotifyWake();
 	s_worker = std::thread([release = std::move(release), launcherPath] {
 		std::string error;
-		const bool success = DownloadRelease(release, launcherPath, error);
+		const bool success = DownloadRelease(release, launcherPath, s_transfer, error);
 		{
 			std::scoped_lock lock(s_mutex);
 			if (success)s_state = LauncherUpdateState::ReadyToInstall;
 			else
 			{
 				s_error = std::move(error);
-				s_state = s_cancel.load(std::memory_order_relaxed)
+				s_state = s_transfer.cancel.load(std::memory_order_relaxed)
 					? LauncherUpdateState::Cancelled : LauncherUpdateState::Error;
 			}
 		}
@@ -811,7 +833,7 @@ bool LauncherUpdate_InstallDownloaded(const std::string& launcherPath)
 
 void LauncherUpdate_Cancel()
 {
-	s_cancel.store(true, std::memory_order_relaxed);
+	s_transfer.cancel.store(true, std::memory_order_relaxed);
 	NotifyWake();
 }
 
@@ -824,14 +846,14 @@ LauncherUpdateSnapshot LauncherUpdate_GetSnapshot()
 		snapshot.release = s_release;
 		snapshot.error = s_error;
 	}
-	snapshot.downloaded = s_downloaded.load(std::memory_order_relaxed);
-	snapshot.total = s_total.load(std::memory_order_relaxed);
+	snapshot.downloaded = s_transfer.downloaded.load(std::memory_order_relaxed);
+	snapshot.total = s_transfer.total.load(std::memory_order_relaxed);
 	return snapshot;
 }
 
 void LauncherUpdate_Shutdown()
 {
-	s_cancel.store(true, std::memory_order_relaxed);
+	s_transfer.cancel.store(true, std::memory_order_relaxed);
 	JoinWorker();
 	LauncherUpdate_SetWakeCallback(nullptr);
 }
@@ -886,6 +908,39 @@ bool LauncherUpdate_RecoverInstallation(const std::string& launcherPath, std::st
 			}
 		}
 		fsdevCommitDevice("sdmc");
+	}
+	return true;
+}
+
+bool LauncherUpdate_DownloadArmsx2(LauncherTransfer& transfer, std::string& error)
+{
+	LauncherReleaseInfo release;
+	if (!FetchLatestRelease(kArmsx2Source, transfer, release, error))
+		return false;
+	if (release.assetUrl.empty())
+	{
+		error = "The latest ARMSX2 release has no armsx2-nx.nro.";
+		return false;
+	}
+	transfer.total.store(release.assetSize, std::memory_order_relaxed);
+	mkdir("sdmc:/switch", 0777);
+	mkdir("sdmc:/switch/armsx2-nx", 0777);
+	// Downloaded beside it, checked against GitHub's SHA-256 and as an NRO, then put in place.
+	if (!DownloadRelease(release, kArmsx2Path, transfer, error))
+		return false;
+	const std::string temporary = std::string(kArmsx2Path) + ".update.tmp";
+	struct stat existing{};
+	if (lstat(kArmsx2Path, &existing) == 0 && std::remove(kArmsx2Path) != 0)
+	{
+		std::remove(temporary.c_str());
+		error = "Could not replace the armsx2-nx.nro already on the SD card.";
+		return false;
+	}
+	if (std::rename(temporary.c_str(), kArmsx2Path) != 0 || R_FAILED(fsdevCommitDevice("sdmc")))
+	{
+		std::remove(temporary.c_str());
+		error = "Could not save armsx2-nx.nro on the SD card.";
+		return false;
 	}
 	return true;
 }

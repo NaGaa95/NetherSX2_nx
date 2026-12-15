@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 
@@ -38,6 +39,14 @@ struct LauncherUpdateSnapshot
 	std::uint64_t total{};
 };
 
+// The progress and cancellation of one download.
+struct LauncherTransfer
+{
+	std::atomic_bool cancel{false};
+	std::atomic_uint64_t downloaded{0};
+	std::atomic_uint64_t total{0};
+};
+
 using LauncherUpdateWakeCallback = void (*)(void* user_data);
 
 const char* LauncherUpdate_BuiltReleaseTag();
@@ -53,3 +62,7 @@ void LauncherUpdate_SetWakeCallback(LauncherUpdateWakeCallback callback,
 void LauncherUpdate_Shutdown();
 
 bool LauncherUpdate_RecoverInstallation(const std::string& launcherPath, std::string& error);
+
+// Downloads the latest release of ARMSX2 to sdmc:/switch/armsx2-nx/armsx2-nx.nro.
+// Blocks; transfer can be read and cancelled from another thread.
+bool LauncherUpdate_DownloadArmsx2(LauncherTransfer& transfer, std::string& error);

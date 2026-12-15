@@ -5164,6 +5164,87 @@ static bool confirmBoxStatic(const char *title,std::initializer_list<const char*
   return confirmBox(shown.c_str(),translated,danger);
 }
 
+static void armsx2Offer(){
+  SDL_Texture *logo=IMG_LoadTexture(g_ren,"romfs:/armsx2.png");
+  constexpr float inset=28,logoSize=120,buttonHeight=56,textX=inset+logoSize+24;
+  const float width=ui::PopupWidth(780),bodyWidth=width-textX-inset,buttonWidth=(width-inset*2-12)/2;
+  const std::string body=uiText("ARMSX2 is another PS2 emulator for the Switch, based on PCSX2, and some games run better on it.")+"\n\n"+
+    uiText("It keeps its own settings, so you can try it next to NetherSX2.");
+  const float textHeight=ui::Wrap(body,bodyWidth,20).size()*ui::LineHeight(20);
+  const float height=inset+std::max(logoSize,48+textHeight)+24+buttonHeight+inset;
+  const SDL_FRect box=ui::PopupRect(width,height);
+  const SDL_FRect later{box.x+inset,box.y+height-buttonHeight-inset,buttonWidth,buttonHeight};
+  const SDL_FRect get{later.x+buttonWidth+12,later.y,buttonWidth,buttonHeight};
+  const SDL_FRect cancel{later.x,later.y,width-inset*2,buttonHeight};
+  LauncherTransfer transfer;
+  std::atomic_bool done{false};
+  std::thread worker;
+  std::string error;
+  bool downloading=false,ok=false,choice=true;
+  for(;;){
+    if(!beginUiFrame()){transfer.cancel=true;break;}
+    SDL_Event e;
+    navRepeat();
+    bool start=false,close=false;
+    while(pollUiEvent(e)){
+      pumpStick(e);
+      int tx=0,ty=0;
+      if(touchFeed(e,&tx,&ty)==TOUCH_TAP){
+        if(!downloading&&ui::Contains(get,(float)tx,(float)ty)) start=true;
+        else if(ui::Contains(downloading?cancel:later,(float)tx,(float)ty)) close=true;
+      }
+      if(e.type==SDL_CONTROLLERBUTTONDOWN){
+        if(e.cbutton.button==BTN_CONFIRM) (downloading||!choice?close:start)=true;
+        if(e.cbutton.button==BTN_CANCEL) close=true;
+        if(e.cbutton.button==SDL_CONTROLLER_BUTTON_DPAD_LEFT) choice=false;
+        if(e.cbutton.button==SDL_CONTROLLER_BUTTON_DPAD_RIGHT) choice=true;
+      }
+    }
+    if(start&&!g_griddbReady){
+      modalMessageStatic("No connection",{"Connect the Switch to the internet to download ARMSX2."});
+      continue;
+    }
+    if(start){
+      downloading=true;
+      worker=std::thread([&]{ok=LauncherUpdate_DownloadArmsx2(transfer,error);done=true;});
+    }
+    if(close){
+      if(!downloading) break;
+      transfer.cancel=true;
+    }
+    if(downloading&&done) break;
+
+    drawPopupPage();
+    ui::Popup(width,height);
+    ui::Picture(logo,{box.x+inset,box.y+inset,logoSize,logoSize},14,true);
+    const float x=box.x+textX,y=box.y+inset;
+    ui::Line({x,y-2,bodyWidth,40},"ARMSX2",27,ui::INK,-1,false,true);
+    if(!downloading){
+      ui::Wrapped(x,y+48,bodyWidth,body,20,20,ui::SOFT);
+      ui::Button(later,tr("Not now"),!choice);
+      ui::Button(get,tr("Download"),choice,ui::INK,ui::Icon::Download);
+      drawFooterHints({{"A","Select"},{"B","Back"}});
+    } else {
+      const std::uint64_t got=transfer.downloaded,total=transfer.total;
+      char amount[64]{};
+      if(total&&!transfer.cancel) snprintf(amount,sizeof(amount),"  %.1f / %.1f MB",got/1048576.0,total/1048576.0);
+      ui::Line({x,y+48,bodyWidth,30},uiText(transfer.cancel?"Cancelling...":total?"Downloading ARMSX2":"Connecting...")+amount,20,ui::SOFT);
+      ui::Progress({x,y+94,bodyWidth,12},total?(double)got/total:0.0);
+      ui::Button(cancel,tr("Cancel"),true);
+      drawFooterHints({{"B","Cancel"}});
+    }
+    SDL_RenderPresent(g_ren);waitForNextFrame(downloading);
+  }
+  if(worker.joinable()) worker.join();
+  if(logo) SDL_DestroyTexture(logo);
+  if(!downloading) return;
+  if(ok)
+    modalMessageStatic("ARMSX2 downloaded",{"Saved to sdmc:/switch/armsx2-nx/armsx2-nx.nro.",
+      "Start it from the Homebrew Menu, the same way as NetherSX2."});
+  else if(!transfer.cancel)
+    modalMessage(tr("Download failed"),{error});
+}
+
 static std::string installedReleaseTag() {
   const std::string built=LauncherUpdate_BuiltReleaseTag();
   const std::string stored=storeGet(g_global,"Wrapper/InstalledReleaseTag","");
@@ -6846,6 +6927,11 @@ int main(int argc, char **argv){
   if(!forwarderRequested&&g_griddbReady&&
      strcmp(storeGet(g_global,"Wrapper/CheckUpdatesAtBoot","true"),"false")!=0)
     LauncherUpdate_StartCheck(installedReleaseTag());
+  // Shown once, after an update or a new install.
+  if(!forwarderRequested&&strcmp(storeGet(g_global,"Wrapper/Armsx2OfferShown","0"),"1")!=0){
+    storeSet(g_global,"Wrapper/Armsx2OfferShown","1"); storeSave(g_global,LAUNCHER_INI);
+    armsx2Offer();
+  }
   bool forwarderPending=forwarderRequested&&!forwarderMatched;
   const Uint32 forwarderDeadline=forwarderPending?SDL_GetTicks()+15000:0;
   if(forwarderPending&&!usbRefreshAt) usbRefreshAt=SDL_GetTicks()+300;
