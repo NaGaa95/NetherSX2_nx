@@ -147,5 +147,3 @@ Unless noted otherwise, the source in this repository is under the MIT License
 GPL-3.0-or-later. The native LSFG library under `third_party/lsfg-deko3d` is also
 GPL-3.0-or-later, and its adapted UAM bridge/build integration under
 `source/deko3d/compiler` is GPL-2.0-or-later. Their original notices are preserved.
-The sliders settings icon from Autorun is LGPL-2.1-or-later; its notice and license are included in
-`launcher/romfs/icons/`.
