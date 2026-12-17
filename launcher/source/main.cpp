@@ -466,12 +466,12 @@ static const Choice C_lsfgMult[] = { {"2x","2"}, {"3x","3"}, {"4x","4"} };
 #ifdef __SWITCH2__
 static const Choice C_lsfgFlow[] = { {"Quarter","0.25"}, {"Half (recommended)","0.5"}, {"Full","1"} };
 static const Choice C_lsfgTarget[] = {
-  {"Auto (Display)","0"}, {"50 FPS (PAL)","50"}, {"60 FPS","60"}, {"90 FPS","90"}, {"120 FPS","120"}
+  {"Auto","0"}, {"60 FPS","60"}, {"90 FPS","90"}, {"120 FPS","120"}
 };
 #else
 static const Choice C_lsfgFlow[] = { {"Quarter (recommended)","0.25"}, {"Half","0.5"} };
 static const Choice C_lsfgTarget[] = {
-  {"Auto (60 Hz)","0"}, {"50 FPS (PAL)","50"}, {"60 FPS","60"}
+  {"Auto","0"}, {"60 FPS","60"}
 };
 #endif
 static const Choice C_aspect[]   = { {"4:3","4:3"}, {"16:9","16:9"}, {"Stretch","Stretch"}, {"Auto","Auto 4:3/3:2"} };
@@ -4640,9 +4640,15 @@ static void optActivate(const Opt &o,const SDL_FRect &row) {
 
 static bool optVisible(const Opt &o) {
   if(!o.key) return true;
+  const bool lsfgOn=strcmp(iniGet("Wrapper/LSFGEnabled","false"),"true")==0;
   const bool fixedMode=strcmp(iniGet("Wrapper/LSFGMode","adaptive"),"fixed")==0;
-  if(!strcmp(o.key,"Wrapper/LSFGMultiplier")) return fixedMode;
-  if(!strcmp(o.key,"Wrapper/LSFGTargetFps")) return !fixedMode;
+  const bool makoScalerOn=strcmp(iniGet("Wrapper/MakoScaler","false"),"true")==0;
+  if(!strcmp(o.key,"Wrapper/LSFGMode")||!strcmp(o.key,"Wrapper/LSFGFlowScale")||
+     !strcmp(o.key,"Wrapper/LSFGPerformance")||!strcmp(o.key,"Wrapper/LSFGFp16"))
+    return lsfgOn;
+  if(!strcmp(o.key,"Wrapper/LSFGMultiplier")) return lsfgOn && fixedMode;
+  if(!strcmp(o.key,"Wrapper/LSFGTargetFps")) return lsfgOn && !fixedMode;
+  if(!strcmp(o.key,"Wrapper/MakoScalerSharpness")) return makoScalerOn;
   return true;
 }
 

@@ -854,20 +854,22 @@ static void quick_menu_sync_lsfg_game_state(void) {
 }
 
 static int quick_menu_fg_build_rows(QuickMenuFrameGenItem *rows, int cap) {
+  const bool prepared = SwitchLSFG_IsPrepared();
   const bool fixed = (SwitchLSFG_GetMode() == LSFG_MODE_FIXED);
   int n = 0;
   if (n < cap) rows[n++] = QUICK_FG_TOGGLE;
-  if (n < cap) rows[n++] = QUICK_FG_STATUS;
-  if (n < cap) rows[n++] = QUICK_FG_MODE;
-  if (fixed && n < cap) rows[n++] = QUICK_FG_MULTIPLIER;
-  if (!fixed && n < cap) rows[n++] = QUICK_FG_TARGET_FPS;
-  if (n < cap) rows[n++] = QUICK_FG_FLOW;
-  if (n < cap) rows[n++] = QUICK_FG_PERFORMANCE;
+  if (prepared) {
+    if (n < cap) rows[n++] = QUICK_FG_MODE;
+    if (fixed && n < cap) rows[n++] = QUICK_FG_MULTIPLIER;
+    if (!fixed && n < cap) rows[n++] = QUICK_FG_TARGET_FPS;
+    if (n < cap) rows[n++] = QUICK_FG_FLOW;
+    if (n < cap) rows[n++] = QUICK_FG_PERFORMANCE;
 #ifdef __SWITCH2__
-  if (n < cap) rows[n++] = QUICK_FG_FP16;
+    if (n < cap) rows[n++] = QUICK_FG_FP16;
 #endif
+  }
   if (n < cap) rows[n++] = QUICK_FG_MAKO_SCALER;
-  if (n < cap) rows[n++] = QUICK_FG_MAKO_SHARPNESS;
+  if (SwitchLSFG_GetMakoScaler() && n < cap) rows[n++] = QUICK_FG_MAKO_SHARPNESS;
   if (n < cap) rows[n++] = QUICK_FG_MAKO_SMAA;
   if (n < cap) rows[n++] = QUICK_FG_BACK;
   return n;
@@ -1084,8 +1086,7 @@ static void quick_menu_draw_framegen(void) {
         break;
       case QUICK_FG_TARGET_FPS: {
         const uint32_t t = SwitchLSFG_GetTargetFps();
-        if (t == 0) text_append(text, sizeof(text), "%sAdaptive target: Auto (%u Hz)\n",
-                                marker, SwitchLSFG_DisplayRefreshHz());
+        if (t == 0) text_append(text, sizeof(text), "%sAdaptive target: Auto\n", marker);
         else text_append(text, sizeof(text), "%sAdaptive target: %u FPS\n", marker, t);
         break;
       }
@@ -1167,9 +1168,9 @@ static void quick_menu_fg_adjust(QuickMenuFrameGenItem item, int dir) {
     }
     case QUICK_FG_TARGET_FPS: {
 #ifdef __SWITCH2__
-      static const int targets[] = {0, 50, 60, 90, 120};
+      static const int targets[] = {0, 60, 90, 120};
 #else
-      static const int targets[] = {0, 50, 60};
+      static const int targets[] = {0, 60};
 #endif
       const int n = (int)(sizeof(targets) / sizeof(*targets));
       const int cur = (int)SwitchLSFG_GetTargetFps();
