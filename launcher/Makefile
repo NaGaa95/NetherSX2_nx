@@ -24,7 +24,7 @@ ROMFS		:=	romfs		# bundles the emulator cores (cores/emucore_*.so)
 
 APP_TITLE	:=	NetherSX2
 APP_AUTHOR	:=	naga
-APP_VERSION	:=	1.4.2
+APP_VERSION	:=	1.4.3
 RELEASE_VERSION	?=	$(APP_VERSION)
 
 #---------------------------------------------------------------------------------
