@@ -136,10 +136,11 @@ uint32_t SwitchLSFGScheduler::RequiredGeneratedCapacity(const SwitchLSFGSchedule
 {
 	if (config.mode == SwitchLSFGMode::Adaptive)
 	{
-		// Adaptive mode chooses its own headroom from display refresh:
-		// 60 Hz -> up to 3x (2 generated, covers PAL 25->60 and 20->60 cleanly);
-		// 120 Hz -> up to 4x (3 generated, covers PAL 25->100 and NTSC 30->120).
-		return ClampRefreshHz(config.displayRefreshHz) >= 100u ? 3u : 2u;
+		// 60 Hz caps at 2x (1 generated frame): emitting 2 generated frames (3 presents)
+		// on a 60 Hz FIFO swapchain blocks for 50 ms (20 FPS), which feeds back into the
+		// interval estimator and traps 30 FPS games at 20 FPS.
+		// 120 Hz allows up to 4x (3 generated frames, e.g. 30->120 or 60->120).
+		return ClampRefreshHz(config.displayRefreshHz) >= 100u ? 3u : 1u;
 	}
 	return ClampMultiplier(config.multiplier) - 1u;
 }
