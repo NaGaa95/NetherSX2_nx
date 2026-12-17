@@ -34,6 +34,7 @@ namespace lsfgvk::backend {
         VkQueue queue{};
         PFN_vkGetInstanceProcAddr getInstanceProcAddr{};
         std::optional<std::filesystem::path> pipelineCachePath{};
+        bool fp16{false};
     };
 
     ///
@@ -151,6 +152,11 @@ namespace lsfgvk::backend {
 
         /// Record same-queue generation passes without intermediate submissions or CPU waits.
         void recordFrame(Context& context, const vk::CommandBuffer& commandBuffer);
+
+        /// Record same-queue generation passes for a dynamic subset (0..capacity) of frames at
+        /// explicit normalized timestamps in (0, 1). Always updates prepass temporal history.
+        void recordFrame(Context& context, const vk::CommandBuffer& commandBuffer,
+            const float* timestamps, size_t count);
 
         ///
         /// Close a frame generation context

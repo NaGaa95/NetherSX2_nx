@@ -45,9 +45,9 @@ endif
 ifeq ($(RENDERER),DK)
 TARGET := $(notdir $(CURDIR))_dk
 DEFINES += -DUSE_DEKO3D -DGS_RENDERER=12
-SOURCES += source/deko3d
+SOURCES += source/deko3d source/lsfg
 DEKO3D_DEPS_ROOT ?= $(TOPDIR)/out/deko3d-deps
-INCLUDES += source/deko3d third_party/lsfg-deko3d/include $(DEKO3D_DEPS_ROOT)/lsfg/include
+INCLUDES += source/deko3d source/lsfg third_party/lsfg-deko3d/include $(DEKO3D_DEPS_ROOT)/lsfg/include
 else
 ifeq ($(RENDERER),VK)
 DEFINES	+=	-DUSE_VULKAN -DGS_RENDERER=14 -DVK_USE_PLATFORM_VI_NN

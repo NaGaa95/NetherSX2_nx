@@ -126,3 +126,16 @@ void ManagedShader::dispatch(const vk::Vulkan& vk, const vk::CommandBuffer& cmd,
         extent.width, extent.height, 1
     );
 }
+
+void ManagedShader::appendBarriers(std::vector<vk::Barrier>& out) const {
+    out.insert(out.end(), this->barriers.begin(), this->barriers.end());
+}
+
+void ManagedShader::dispatchNoBarrier(const vk::Vulkan& vk, const vk::CommandBuffer& cmd,
+        VkExtent2D extent, VkPipeline& lastPipeline) const {
+    cmd.dispatchNoBarrier(vk, this->shader,
+        this->descriptorSet,
+        extent.width, extent.height, 1,
+        lastPipeline
+    );
+}

@@ -52,7 +52,9 @@ struct Upload {
 };
 
 struct GeneratedFrame {
-  const Image *image = nullptr, *source = nullptr;
+  std::array<const Image *, 3> images{};
+  uint32_t count = 0;
+  const Image *source = nullptr;
 };
 
 class Gpu {
@@ -128,4 +130,5 @@ void reset_shader_cache();
 void lsfg_shutdown();
 void lsfg_prepare();
 GeneratedFrame lsfg_generate(const Image &source, const std::array<std::shared_ptr<Image>, 3> &backbuffers, int slot);
+void mako_shutdown();
 }

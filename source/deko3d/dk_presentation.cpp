@@ -14,20 +14,26 @@ void Gpu::present() {
   Image *frame = backbuffer();
   if (!frame) return;
   const GeneratedFrame generated = lsfg_generate(*frame, m_backbuffers, m_slot);
-  if (generated.image) {
+  uint32_t presented_generated = 0;
+  if (generated.count > 0 && generated.source) {
     m_swapchain.setSwapInterval(1);
-    if (generated.image == frame) {
-      image_written(frame);
-      present_backbuffer();
-    } else {
-      present_image(*generated.image);
+    for (uint32_t i = 0; i < generated.count && i < generated.images.size(); ++i) {
+      const Image *image = generated.images[i];
+      if (!image) continue;
+      if (i == 0 && image == frame) {
+        image_written(frame);
+        present_backbuffer();
+      } else {
+        present_image(*image);
+      }
+      ++presented_generated;
     }
     present_image(*generated.source);
     m_swapchain.setSwapInterval(m_swap_interval);
   } else {
     present_backbuffer();
   }
-  saltynx_frame(1);
+  saltynx_frame_count(1, 1u + presented_generated);
 }
 
 void Gpu::present_image(const Image &image) {

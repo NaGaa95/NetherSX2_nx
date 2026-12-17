@@ -186,6 +186,9 @@ void run(void*) {
 }
 
 void saltynx_start(void) {
+#ifdef __SWITCH2__
+    return;
+#endif
     if (running)
         return;
     frame_count.store(0, std::memory_order_relaxed);
@@ -211,6 +214,9 @@ void saltynx_start(void) {
 }
 
 void saltynx_stop(void) {
+#ifdef __SWITCH2__
+    return;
+#endif
     if (!running)
         return;
     stopping.store(true, std::memory_order_release);
@@ -231,17 +237,28 @@ void saltynx_set_resolution(uint32_t width, uint32_t height) {
 }
 
 void saltynx_frame(uint8_t api) {
+    saltynx_frame_count(api, 1u);
+}
+
+void saltynx_frame_count(uint8_t api, uint32_t count) {
+#ifdef __SWITCH2__
+    (void)api;
+    (void)count;
+    return;
+#endif
+    const uint32_t frames = std::max(count, 1u);
     const auto now = armGetSystemTick();
     const auto previous = previous_tick.exchange(now, std::memory_order_relaxed);
-    const auto index = frame_count.fetch_add(1, std::memory_order_acq_rel);
+    const auto base_index = frame_count.fetch_add(frames, std::memory_order_acq_rel);
     if (previous && now > previous) {
         const auto delta = now - previous;
         if (delta >= armGetSystemTickFreq()) {
             for (auto& ticks : frame_ticks)
                 ticks.store(0, std::memory_order_relaxed);
         } else {
-            frame_ticks[index % frame_ticks.size()].store(uint32_t(std::min(delta, uint64_t(UINT32_MAX))),
-                std::memory_order_relaxed);
+            const auto per_frame = uint32_t(std::clamp<uint64_t>(delta / frames, 1u, UINT32_MAX));
+            for (uint32_t i = 0; i < frames; ++i)
+                frame_ticks[(base_index + i) % frame_ticks.size()].store(per_frame, std::memory_order_relaxed);
         }
     }
     graphics_api.store(api, std::memory_order_relaxed);

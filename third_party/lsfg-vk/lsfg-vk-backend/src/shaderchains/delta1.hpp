@@ -53,6 +53,8 @@ namespace lsfgvk::backend {
     private:
         std::vector<vk::Image> tempImages0;
         std::vector<vk::Image> tempImages1;
+        std::vector<vk::Image> branch1Temp0;
+        std::vector<vk::Image> branch1Temp1;
         ls::lazy<vk::Image> image0;
         ls::lazy<vk::Image> image1;
 

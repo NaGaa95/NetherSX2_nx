@@ -209,10 +209,67 @@ static bool normalizeLsfgStore(Store &store) {
   }
   if (storeHas(store, "Wrapper/LSFGFlowScale")) {
     const double flow = std::strtod(
-        storeGet(store, "Wrapper/LSFGFlowScale", "0.25"), nullptr);
+        storeGet(store, "Wrapper/LSFGFlowScale",
+#ifdef __SWITCH2__
+                 "0.5"
+#else
+                 "0.25"
+#endif
+        ), nullptr);
+#ifdef __SWITCH2__
+    const char *normalized = flow > 0.75 ? "1" : flow > 0.375 ? "0.5" : "0.25";
+#else
     const char *normalized = flow > 0.375 ? "0.5" : "0.25";
+#endif
     if (strcmp(storeGet(store, "Wrapper/LSFGFlowScale", "0.25"), normalized)) {
       storeSet(store, "Wrapper/LSFGFlowScale", normalized);
+      changed = true;
+    }
+  }
+  if (storeHas(store, "Wrapper/LSFGMode")) {
+    const char *mode = storeGet(store, "Wrapper/LSFGMode", "adaptive");
+    if (strcmp(mode, "adaptive") && strcmp(mode, "fixed")) {
+      storeSet(store, "Wrapper/LSFGMode", "adaptive");
+      changed = true;
+    }
+  }
+  if (storeHas(store, "Wrapper/LSFGMultiplier")) {
+    const int mult = atoi(storeGet(store, "Wrapper/LSFGMultiplier", "2"));
+    const int clamped = std::clamp(mult, 2, 4);
+    char buf[8];
+    snprintf(buf, sizeof(buf), "%d", clamped);
+    if (strcmp(storeGet(store, "Wrapper/LSFGMultiplier", "2"), buf)) {
+      storeSet(store, "Wrapper/LSFGMultiplier", buf);
+      changed = true;
+    }
+  }
+  if (storeHas(store, "Wrapper/LSFGTargetFps")) {
+    const int target = atoi(storeGet(store, "Wrapper/LSFGTargetFps", "0"));
+#ifdef __SWITCH2__
+    const bool ok = target == 0 || target == 50 || target == 60 || target == 90 || target == 120;
+    const char *fallback = "0";
+#else
+    const bool ok = target == 0 || target == 50 || target == 60;
+    const char *fallback = target > 60 ? "60" : "0";
+#endif
+    if (!ok) {
+      storeSet(store, "Wrapper/LSFGTargetFps", fallback);
+      changed = true;
+    }
+  }
+#ifndef __SWITCH2__
+  if (storeHas(store, "Wrapper/LSFGFp16") &&
+      strcmp(storeGet(store, "Wrapper/LSFGFp16", "false"), "false")) {
+    storeSet(store, "Wrapper/LSFGFp16", "false");
+    changed = true;
+  }
+#endif
+  if (storeHas(store, "Wrapper/MakoScalerSharpness")) {
+    const int sharp = std::clamp(atoi(storeGet(store, "Wrapper/MakoScalerSharpness", "50")), 0, 100);
+    char buf[8];
+    snprintf(buf, sizeof(buf), "%d", sharp);
+    if (strcmp(storeGet(store, "Wrapper/MakoScalerSharpness", "50"), buf)) {
+      storeSet(store, "Wrapper/MakoScalerSharpness", buf);
       changed = true;
     }
   }
@@ -404,7 +461,19 @@ static const Choice C_upscale[]  = { {"0.25x","0.25"},{"0.5x","0.5"},{"0.75x","0
                                      {"2x (~720p)","2"},{"2.25x","2.25"},{"2.5x","2.5"},{"2.75x","2.75"},{"3x (~1080p)","3"},
                                      {"4x (~1440p)","4"},{"5x (~1800p)","5"},{"6x (4K ~2160p)","6"} };
 static const Choice C_bool[]     = { {"Off","false"}, {"On","true"} };
+static const Choice C_lsfgMode[] = { {"Adaptive","adaptive"}, {"Fixed","fixed"} };
+static const Choice C_lsfgMult[] = { {"2x","2"}, {"3x","3"}, {"4x","4"} };
+#ifdef __SWITCH2__
+static const Choice C_lsfgFlow[] = { {"Quarter","0.25"}, {"Half (recommended)","0.5"}, {"Full","1"} };
+static const Choice C_lsfgTarget[] = {
+  {"Auto (Display)","0"}, {"50 FPS (PAL)","50"}, {"60 FPS","60"}, {"90 FPS","90"}, {"120 FPS","120"}
+};
+#else
 static const Choice C_lsfgFlow[] = { {"Quarter (recommended)","0.25"}, {"Half","0.5"} };
+static const Choice C_lsfgTarget[] = {
+  {"Auto (60 Hz)","0"}, {"50 FPS (PAL)","50"}, {"60 FPS","60"}
+};
+#endif
 static const Choice C_aspect[]   = { {"4:3","4:3"}, {"16:9","16:9"}, {"Stretch","Stretch"}, {"Auto","Auto 4:3/3:2"} };
 static const Choice C_fmvasp[]   = { {"Off","Off"}, {"4:3","4:3"}, {"16:9","16:9"} };
 static const Choice C_vsync[]    = { {"Off","0"}, {"On","1"}, {"Adaptive","2"} };
@@ -486,10 +555,28 @@ static const Opt S_enhance[] = {
   O_CHOICE("HW download mode", "EmuCore/GS/HWDownloadMode", C_hwdl, "0"),
 };
 static const Opt S_framegen[] = {
-  O_CHOICE("LSFG 2x (Vulkan / Deko3D)", "Wrapper/LSFGEnabled", C_bool, "false"),
-  O_CHOICEG("Flow resolution", "Wrapper/LSFGFlowScale", C_lsfgFlow, "0.25", "Wrapper/LSFGEnabled", "false"),
-  O_CHOICEG("Performance mode", "Wrapper/LSFGPerformance", C_bool, "true", "Wrapper/LSFGEnabled", "false"),
+#ifdef __SWITCH2__
+  O_CHOICE("LSFG (Vulkan / Drako3D)", "Wrapper/LSFGEnabled", C_bool, "false"),
+#else
+  O_CHOICE("LSFG (Vulkan / Deko3D)", "Wrapper/LSFGEnabled", C_bool, "false"),
+#endif
   O_STATUS("Lossless.dll"),
+  O_CHOICEG("Mode", "Wrapper/LSFGMode", C_lsfgMode, "adaptive", "Wrapper/LSFGEnabled", "false"),
+  O_CHOICEG("Multiplier", "Wrapper/LSFGMultiplier", C_lsfgMult, "2", "Wrapper/LSFGEnabled", "false"),
+  O_CHOICEG("Adaptive target", "Wrapper/LSFGTargetFps", C_lsfgTarget, "0", "Wrapper/LSFGEnabled", "false"),
+#ifdef __SWITCH2__
+  O_CHOICEG("Flow resolution", "Wrapper/LSFGFlowScale", C_lsfgFlow, "0.5", "Wrapper/LSFGEnabled", "false"),
+#else
+  O_CHOICEG("Flow resolution", "Wrapper/LSFGFlowScale", C_lsfgFlow, "0.25", "Wrapper/LSFGEnabled", "false"),
+#endif
+  O_CHOICEG("Performance mode", "Wrapper/LSFGPerformance", C_bool, "true", "Wrapper/LSFGEnabled", "false"),
+#ifdef __SWITCH2__
+  O_CHOICEG("Half precision (FP16)", "Wrapper/LSFGFp16", C_bool, "false", "Wrapper/LSFGEnabled", "false"),
+#endif
+  O_CHOICE("MAKO Scaler", "Wrapper/MakoScaler", C_bool, "false"),
+  O_SCALED_RANGEG("MAKO Scaler sharpness", "Wrapper/MakoScalerSharpness", 0, 100, 5, "50", 1, "%",
+                  "Wrapper/MakoScaler", "false"),
+  O_CHOICE("MAKO SMAA", "Wrapper/MakoSMAA", C_bool, "false"),
 };
 static const Opt S_audio[] = {
   O_RANGE ("Volume",           "SPU2/Mixing/FinalVolume", 0, 100, 5, "100"),
@@ -702,11 +789,32 @@ static const SettingHelpEntry SETTING_HELP[] = {
    "Changes synchronization for data read back from the GPU. Accurate is safest. Less synchronized modes may improve demanding games but can break effects, videos, or other rendering that depends on GS downloads."},
 
   {"Wrapper/LSFGEnabled", "Frame generation",
-   "Makes LSFG 2x available for this launch. Frame generation starts Off in-game and must be enabled from the overlay. Native 50/60 FPS sources use protected passthrough. Requires Vulkan or Deko3D and a user-supplied Lossless.dll."},
+   "Makes LSFG frame generation available for this launch (2x-4x Fixed or Adaptive for NTSC 30/60 and PAL 25/50 FPS). Frame generation starts Off in-game and is enabled from the quick menu. Native-rate sources use automatic passthrough. Requires Vulkan or Deko3D and a user-supplied Lossless.dll."},
+  {"Wrapper/LSFGMode", "Frame generation scheduler",
+   "Adaptive dynamically paces integer and fractional frames (e.g. PAL 25->60 Hz or variable framerates) to hit the target FPS and passes native-rate games through. Fixed uses a locked 2x-4x multiplier clamped to display refresh."},
+  {"Wrapper/LSFGMultiplier", "Frame generation multiplier",
+   "Sets the fixed frame-generation multiplier (2x, 3x, or 4x). Higher multipliers require more GPU time and memory and are clamped to the display refresh rate."},
+  {"Wrapper/LSFGTargetFps", "Adaptive target frame rate",
+#ifdef __SWITCH2__
+   "Target output frame rate used by Adaptive mode. Auto follows the active display refresh rate (60 Hz or 120 Hz)."
+#else
+   "Target output frame rate used by Adaptive mode. Auto targets 60 Hz; choose 50 FPS for clean 2x PAL pacing."
+#endif
+  },
   {"Wrapper/LSFGFlowScale", "Frame generation quality",
-   "Sets the resolution used for optical-flow analysis. Half can retain more motion detail but costs considerably more GPU time and memory; Quarter is recommended on Switch."},
+   "Sets the resolution used for optical-flow analysis. Higher resolution retains more motion detail at higher GPU and memory cost; Quarter is recommended on Switch."},
   {"Wrapper/LSFGPerformance", "Frame generation performance",
    "Uses LSFG's lighter performance-oriented path. Keep it enabled on Switch unless testing image quality with ample GPU headroom."},
+#ifdef __SWITCH2__
+  {"Wrapper/LSFGFp16", "Half-precision compute (FP16)",
+   "Requests Lossless.dll's FP16 compute shaders on Switch 2 (Vulkan shaderFloat16 and Drako3D). Automatically falls back to FP32 if unsupported."},
+#endif
+  {"Wrapper/MakoScaler", "Open MAKO Spatial Scaler",
+   "Single-pass sharpened cubic spatial scaler with contrast-aware anti-ringing and bounded local sharpening (GPL-3.0-or-later). Works on Deko3D (internal-to-display upscaling) and Vulkan (swapchain-level reconstruction/sharpening) without Lossless.dll."},
+  {"Wrapper/MakoScalerSharpness", "MAKO Scaler sharpness",
+   "Controls the bounded local sharpening strength for the MAKO Spatial Scaler (0% to 100%, default 50%)."},
+  {"Wrapper/MakoSMAA", "Open MAKO SMAA 1x",
+   "Three-pass compute Subpixel Morphological Antialiasing (HIGH preset, MIT license). Smooths jagged edges on Deko3D and Vulkan independently of LSFG and without Lossless.dll."},
 
   {"SPU2/Mixing/FinalVolume", "Audio output",
    "Sets the final emulator volume sent to the Switch audio output. It does not change the game's internal volume setting."},
@@ -902,7 +1010,7 @@ static SettingHelpInfo settingHelpFor(const Opt &option) {
       return {"Settings group","Contains the frame limiter, normal/turbo/slow-motion targets, and the base NTSC/PAL video rates. Changing base video timing can affect game logic."};
   }
   if(option.type==OT_STATUS)
-    return {"Required component","Shows whether Lossless.dll is installed in sdmc:/config/lsfg/. LSFG options cannot be enabled while it is missing."};
+    return {"Required component","Shows whether Lossless.dll is installed in sdmc:/config/lsfg/. LSFG options cannot be enabled while it is missing; MAKO Scaler and MAKO SMAA still work without it."};
   return {"Setting","Changes this launcher or emulator option. Use the default value when troubleshooting an unexpected game-specific problem."};
 }
 
@@ -4365,7 +4473,7 @@ static const char *settingsScreenDescription(int screen) {
     case SCR_ENHANCE:
       return "Contains advanced GS accuracy controls, visual enhancements, custom-texture support, and game-specific rendering workarounds. Higher accuracy often requires more GPU time.";
     case SCR_FRAMEGEN:
-      return "Configures Vulkan and Deko3D LSFG 2x support for a launch. It interpolates 25/30 FPS sources to the 60 Hz display; native 50/60 FPS sources use protected passthrough.";
+      return "Configures Vulkan and Deko3D LSFG frame generation (Adaptive or Fixed 2x-4x for NTSC/PAL) and independent open MAKO Scaler and SMAA 1x post-processing.";
     case SCR_AUDIO:
       return "Controls final volume, SPU2 interpolation, synchronization, and buffering. Smaller buffers reduce audio delay but are less tolerant of uneven performance.";
     case SCR_EMU:
@@ -4530,6 +4638,14 @@ static void optActivate(const Opt &o,const SDL_FRect &row) {
   else optAdjust(o,1);
 }
 
+static bool optVisible(const Opt &o) {
+  if(!o.key) return true;
+  const bool fixedMode=strcmp(iniGet("Wrapper/LSFGMode","adaptive"),"fixed")==0;
+  if(!strcmp(o.key,"Wrapper/LSFGMultiplier")) return fixedMode;
+  if(!strcmp(o.key,"Wrapper/LSFGTargetFps")) return !fixedMode;
+  return true;
+}
+
 static int s_setSel[SCR_COUNT]={0};
 static void runSettings(int scr, SDL_GameController *pad, const char *ctx) {
   if(scr==SCR_FRAMEGEN){
@@ -4540,7 +4656,19 @@ static void runSettings(int scr, SDL_GameController *pad, const char *ctx) {
     removeLegacySmcSettings(g_global);
     if(g_active!=&g_global) removeLegacySmcSettings(*g_active);
   }
-  const Screen &S=g_screens[scr];
+  const Screen &base=g_screens[scr];
+  Screen S=base;
+  std::vector<Opt> rows;
+  auto rebuildRows=[&]{
+    rows.clear();
+    rows.reserve(base.n);
+    for(int i=0;i<base.n;++i){
+      if(optVisible(base.opts[i])) rows.push_back(base.opts[i]);
+    }
+    S.opts=rows.data();
+    S.n=(int)rows.size();
+  };
+  rebuildRows();
   int &sel=s_setSel[scr];
   if(sel<0||sel>=S.n) sel=0;
   while(sel<S.n-1 && !optEnabled(S.opts[sel])) sel++;
@@ -4553,13 +4681,19 @@ static void runSettings(int scr, SDL_GameController *pad, const char *ctx) {
   });
   for(;;){
     if(!beginUiFrame()||railLeaving()) return;
+    rebuildRows();
+    if(sel<0||sel>=S.n) sel=std::max(0,S.n-1);
     SDL_Event e;
     navRepeat();
     while(pollUiEvent(e)){
       const RowInput input=rowInput(e,list,S.n,sel,row);
       if(input.kind==RowInput::Back) return;
       const Opt &o=S.opts[sel];
-      if(input.kind==RowInput::Step) optAdjust(o,input.value);
+      if(input.kind==RowInput::Step){
+        optAdjust(o,input.value);
+        rebuildRows();
+        if(sel>=S.n) sel=std::max(0,S.n-1);
+      }
       else if(input.kind==RowInput::Choose){
         if(o.type==OT_SUBMENU){ runSettings(o.sub,pad,ctx); if(railLeaving()) return; }
         else if(o.type==OT_TEXT){
@@ -4575,11 +4709,16 @@ static void runSettings(int scr, SDL_GameController *pad, const char *ctx) {
           if(tok&&*tok) iniSet(o.key,tok);
         }
         else optActivate(o,list.RowRect(sel));
+        rebuildRows();
+        if(sel>=S.n) sel=std::max(0,S.n-1);
       }
       else if(input.kind==RowInput::Button&&input.value==BTN_X)
         showOptionHelp(tr(S.title),o,ctx&&*ctx?tr("Per-game setting"):tr("Global setting"));
-      else if(input.kind==RowInput::Button&&input.value==BTN_Y&&resetOption(o))
+      else if(input.kind==RowInput::Button&&input.value==BTN_Y&&resetOption(o)){
         toast(tr("Setting reset to default"));
+        rebuildRows();
+        if(sel>=S.n) sel=std::max(0,S.n-1);
+      }
     }
     g_page();
     drawPageHints(optionHints(S.opts[sel],S.binds));

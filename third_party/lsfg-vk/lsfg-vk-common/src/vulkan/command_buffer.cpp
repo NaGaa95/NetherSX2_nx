@@ -119,6 +119,82 @@ void CommandBuffer::dispatch(const vk::Vulkan& vk,
     vk.df().CmdDispatch(*this->commandBuffer, x, y, z);
 }
 
+void CommandBuffer::insertComputeBarriers(const vk::Vulkan& vk,
+        const std::vector<vk::Barrier>& barriers) const {
+    if (barriers.empty()) return;
+    vk.df().CmdPipelineBarrier(*this->commandBuffer,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        0,
+        0, VK_NULL_HANDLE,
+        0, VK_NULL_HANDLE,
+        static_cast<uint32_t>(barriers.size()), barriers.data()
+    );
+}
+
+void CommandBuffer::dispatchNoBarrier(const vk::Vulkan& vk,
+        const vk::Shader& shader,
+        const vk::DescriptorSet& set,
+        uint32_t x, uint32_t y, uint32_t z,
+        VkPipeline& lastPipeline) const {
+    const VkPipeline pipe = shader.pipeline();
+    if (pipe != lastPipeline) {
+        vk.df().CmdBindPipeline(*this->commandBuffer,
+            VK_PIPELINE_BIND_POINT_COMPUTE,
+            pipe
+        );
+        lastPipeline = pipe;
+    }
+    vk.df().CmdBindDescriptorSets(*this->commandBuffer,
+        VK_PIPELINE_BIND_POINT_COMPUTE,
+        shader.pipelinelayout(),
+        0, 1, &set.handle(),
+        0, VK_NULL_HANDLE
+    );
+    vk.df().CmdDispatch(*this->commandBuffer, x, y, z);
+}
+
+void CommandBuffer::updateBuffer(const vk::Vulkan& vk, const vk::Buffer& buffer,
+        const void* data, size_t size) const {
+    const VkBufferMemoryBarrier preBarrier{
+        .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_UNIFORM_READ_BIT,
+        .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .buffer = buffer.handle(),
+        .offset = 0,
+        .size = size
+    };
+    vk.df().CmdPipelineBarrier(*this->commandBuffer,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_PIPELINE_STAGE_TRANSFER_BIT,
+        0,
+        0, VK_NULL_HANDLE,
+        1, &preBarrier,
+        0, VK_NULL_HANDLE
+    );
+    vk.df().CmdUpdateBuffer(*this->commandBuffer, buffer.handle(), 0, size, data);
+    const VkBufferMemoryBarrier postBarrier{
+        .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_UNIFORM_READ_BIT,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .buffer = buffer.handle(),
+        .offset = 0,
+        .size = size
+    };
+    vk.df().CmdPipelineBarrier(*this->commandBuffer,
+        VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        0,
+        0, VK_NULL_HANDLE,
+        1, &postBarrier,
+        0, VK_NULL_HANDLE
+    );
+}
+
 void CommandBuffer::copyImage(const vk::Vulkan& vk,
         const std::vector<vk::Barrier>& preBarriers,
         std::pair<VkImage, VkImage> images, VkExtent2D extent,

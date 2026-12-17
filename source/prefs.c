@@ -180,11 +180,23 @@ static void prefs_seed_defaults(void) {
 #endif
   prefs_seed("EmuCore/GS/SkipDuplicateFrames", "false");
 
-  // Experimental in-process LSFG-VK bridge. It is deliberately opt-in and the
-  // proprietary shader DLL is never bundled; users provide their own file.
+  // Experimental in-process LSFG frame generation and open MAKO post-processing.
+  // The proprietary shader DLL is never bundled; users provide their own file.
+  // MAKO Scaler and MAKO SMAA operate independently of Lossless.dll.
   prefs_seed("Wrapper/LSFGEnabled", "false");
+  prefs_seed("Wrapper/LSFGMode", "adaptive");
+  prefs_seed("Wrapper/LSFGMultiplier", "2");
+  prefs_seed("Wrapper/LSFGTargetFps", "0");
+#ifdef __SWITCH2__
+  prefs_seed("Wrapper/LSFGFlowScale", "0.5");
+#else
   prefs_seed("Wrapper/LSFGFlowScale", "0.25");
+#endif
   prefs_seed("Wrapper/LSFGPerformance", "true");
+  prefs_seed("Wrapper/LSFGFp16", "false");
+  prefs_seed("Wrapper/MakoScaler", "false");
+  prefs_seed("Wrapper/MakoScalerSharpness", "50");
+  prefs_seed("Wrapper/MakoSMAA", "false");
   prefs_seed("Wrapper/FastmemMode", "hybrid");
   // core
   // Individual codes are controlled by commenting their patch lines. Keep the
@@ -261,9 +273,41 @@ void prefs_init(const char *ini_path) {
   prefs_parse_file(s_ini_path);
   prefs_seed_defaults();
   prefs_remove("Wrapper/LSFGDllPath");
-  const float lsfg_flow = prefs_get_float("Wrapper/LSFGFlowScale", 0.25f);
+  const float lsfg_flow = prefs_get_float("Wrapper/LSFGFlowScale",
+#ifdef __SWITCH2__
+      0.5f
+#else
+      0.25f
+#endif
+  );
+#ifdef __SWITCH2__
+  if (lsfg_flow != 0.25f && lsfg_flow != 0.5f && lsfg_flow != 1.0f)
+    prefs_set_float("Wrapper/LSFGFlowScale", lsfg_flow > 0.75f ? 1.0f : lsfg_flow > 0.375f ? 0.5f : 0.25f);
+#else
   if (lsfg_flow != 0.25f && lsfg_flow != 0.5f)
     prefs_set_float("Wrapper/LSFGFlowScale", lsfg_flow > 0.375f ? 0.5f : 0.25f);
+  if (prefs_get_bool("Wrapper/LSFGFp16", false))
+    prefs_set_bool("Wrapper/LSFGFp16", false);
+#endif
+  const char *lsfg_mode = prefs_get_string("Wrapper/LSFGMode", "adaptive");
+  if (strcmp(lsfg_mode, "adaptive") != 0 && strcmp(lsfg_mode, "fixed") != 0)
+    prefs_set_string("Wrapper/LSFGMode", "adaptive");
+  const int lsfg_mult = prefs_get_int("Wrapper/LSFGMultiplier", 2);
+  if (lsfg_mult < 2 || lsfg_mult > 4)
+    prefs_set_int("Wrapper/LSFGMultiplier", lsfg_mult < 2 ? 2 : 4);
+  const int lsfg_target = prefs_get_int("Wrapper/LSFGTargetFps", 0);
+#ifdef __SWITCH2__
+  if (lsfg_target != 0 && lsfg_target != 50 && lsfg_target != 60 && lsfg_target != 90 && lsfg_target != 120)
+    prefs_set_int("Wrapper/LSFGTargetFps", 0);
+#else
+  if (lsfg_target != 0 && lsfg_target != 50 && lsfg_target != 60)
+    prefs_set_int("Wrapper/LSFGTargetFps", lsfg_target > 60 ? 60 : 0);
+#endif
+  const int mako_sharp = prefs_get_int("Wrapper/MakoScalerSharpness", 50);
+  if (mako_sharp < 0 || mako_sharp > 100)
+    prefs_set_int("Wrapper/MakoScalerSharpness", mako_sharp < 0 ? 0 : 100);
+  if (prefs_get_bool("Wrapper/LSFGEnabled", false))
+    prefs_set_bool("EmuCore/GS/SkipDuplicateFrames", true);
 }
 
 void prefs_save(void) {

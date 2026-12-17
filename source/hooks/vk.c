@@ -37,6 +37,8 @@
 #include "../config.h"
 #include "../prefs.h"
 #include "../lsfg/lsfg_bridge.h"
+#include "../lsfg/mako_vk.h"
+#include "../lsfg/SwitchLSFG.h"
 #include "../saltynx.h"
 
 volatile int vk_present_count = 0;
@@ -136,22 +138,23 @@ static uint32_t         lsfg_main_queue_family = VK_QUEUE_FAMILY_IGNORED;
 
 static VkSwapchainKHR tracked_swapchain;
 static VkExtent2D     tracked_swapchain_extent;
+static VkFormat       tracked_swapchain_format = VK_FORMAT_UNDEFINED;
+static int            tracked_swapchain_transfer_compatible;
 static int            tracked_swapchain_lsfg_compatible;
 
 static LsfgNxRuntime *lsfg_runtime;
+static LsfgSchedulerC *lsfg_scheduler;
+static MakoVkRuntime *mako_runtime;
+static int mako_init_attempted;
 static int lsfg_init_attempted;
 static int lsfg_device_capable;
+static int lsfg_device_fp16_enabled;
 static int lsfg_session_prepared;
-static int lsfg_enabled_requested;
-static int lsfg_runtime_available;
-/* Measure source timing before LSFG; two 60 Hz FIFO presents would halve a
- * native 50/60 FPS game. */
-static uint64_t lsfg_last_source_present_ns;
-static double lsfg_source_interval_ns;
-static unsigned lsfg_source_samples;
-static unsigned lsfg_high_fps_slow_samples;
-static int lsfg_previous_requested;
-static int lsfg_rate_decision = -1; /* -1: measuring, 0: generate, 1: passthrough */
+static int lsfg_generated_last;
+static uint32_t lsfg_runtime_capacity;
+static float lsfg_runtime_flow_scale;
+static bool lsfg_runtime_performance = true;
+static bool lsfg_runtime_fp16;
 
 static PFN_vkCreateDevice real_create_device;
 static PFN_vkGetDeviceQueue real_get_device_queue;
@@ -170,24 +173,20 @@ static unsigned vk_diag_acquire_calls;
 static unsigned vk_diag_swapchain_image_calls;
 #endif
 
-static int lsfg_requested(void) {
-  return __atomic_load_n(&lsfg_enabled_requested, __ATOMIC_ACQUIRE);
-}
-
 int vk_lsfg_is_available(void) {
-  return __atomic_load_n(&lsfg_runtime_available, __ATOMIC_ACQUIRE);
+  return SwitchLSFG_IsAvailable() ? 1 : 0;
 }
 
 int vk_lsfg_is_enabled(void) {
-  return lsfg_requested();
+  return SwitchLSFG_IsEnabled() ? 1 : 0;
 }
 
 int vk_lsfg_is_high_fps_passthrough(void) {
-  return lsfg_requested() && lsfg_rate_decision == 1;
+  return SwitchLSFG_IsHighRatePassthrough() ? 1 : 0;
 }
 
 void vk_lsfg_request_enabled(int enabled) {
-  __atomic_store_n(&lsfg_enabled_requested, enabled != 0, __ATOMIC_RELEASE);
+  SwitchLSFG_RequestEnabled(enabled != 0);
 }
 
 static int file_readable(const char *path) {
@@ -199,13 +198,21 @@ static int file_readable(const char *path) {
 }
 
 static const char *lsfg_dll_path(void) {
-  return file_readable(LSFG_SHARED_DLL_PATH) ? LSFG_SHARED_DLL_PATH : LSFG_DLL_PATH;
+  return SwitchLSFG_DllPath();
 }
 
 static void lsfg_destroy_runtime(void) {
   if (lsfg_runtime) {
     lsfg_nx_destroy(lsfg_runtime);
     lsfg_runtime = NULL;
+    lsfg_runtime_capacity = 0;
+  }
+}
+
+static void mako_destroy_runtime(void) {
+  if (mako_runtime) {
+    mako_vk_destroy(mako_runtime);
+    mako_runtime = NULL;
   }
 }
 
@@ -298,51 +305,25 @@ static VkResult find_lsfg_main_queue_family(
 
 static void reset_tracked_swapchain(void) {
   lsfg_destroy_runtime();
+  mako_destroy_runtime();
+  if (lsfg_scheduler) {
+    SwitchLSFG_SchedulerReset(lsfg_scheduler);
+  }
   tracked_swapchain = VK_NULL_HANDLE;
   memset(&tracked_swapchain_extent, 0, sizeof(tracked_swapchain_extent));
+  tracked_swapchain_format = VK_FORMAT_UNDEFINED;
+  tracked_swapchain_transfer_compatible = 0;
   tracked_swapchain_lsfg_compatible = 0;
+  mako_init_attempted = 0;
   lsfg_init_attempted = 0;
-  lsfg_last_source_present_ns = 0;
-  lsfg_source_interval_ns = 0.0;
-  lsfg_source_samples = 0;
-  lsfg_high_fps_slow_samples = 0;
-  lsfg_previous_requested = 0;
-  lsfg_rate_decision = -1;
-  __atomic_store_n(&lsfg_runtime_available, 0, __ATOMIC_RELEASE);
+  lsfg_generated_last = 0;
+  SwitchLSFG_SetStatus(false, false, false);
 }
 
-static uint64_t lsfg_monotonic_ns(void) {
+static double lsfg_monotonic_sec(void) {
   struct timespec value;
-  if (clock_gettime(CLOCK_MONOTONIC, &value) != 0) return 0;
-  return (uint64_t)value.tv_sec * UINT64_C(1000000000) + (uint64_t)value.tv_nsec;
-}
-
-static uint64_t lsfg_observe_source_present(void) {
-  const uint64_t now = lsfg_monotonic_ns();
-  uint64_t interval = 0;
-  if (now && lsfg_last_source_present_ns && now > lsfg_last_source_present_ns) {
-    interval = now - lsfg_last_source_present_ns;
-    /* Ignore menu stalls, swapchain transitions, and implausibly short bursts. */
-    if (interval >= UINT64_C(4000000) && interval <= UINT64_C(100000000)) {
-      if (!lsfg_source_samples)
-        lsfg_source_interval_ns = (double)interval;
-      else
-        lsfg_source_interval_ns =
-            lsfg_source_interval_ns * 0.875 + (double)interval * 0.125;
-      if (lsfg_source_samples < 120) ++lsfg_source_samples;
-    } else {
-      interval = 0;
-    }
-  }
-  lsfg_last_source_present_ns = now;
-  return interval;
-}
-
-static int lsfg_source_is_high_rate(void) {
-  /* Conservative boundary between 30 FPS and a slightly dipping 50/60 FPS game. */
-  return lsfg_source_samples >= 8 &&
-         lsfg_source_interval_ns > 0.0 &&
-         lsfg_source_interval_ns < 30000000.0;
+  if (clock_gettime(CLOCK_MONOTONIC, &value) != 0) return 0.0;
+  return (double)value.tv_sec + (double)value.tv_nsec * 1e-9;
 }
 
 // surface: Android create-info -> NVK VI surface. ci->window is the core's
@@ -404,8 +385,19 @@ vkCreateDevice_shim(VkPhysicalDevice physical_device,
   VkPhysicalDeviceTimelineSemaphoreFeatures *existing_timeline = NULL;
   VkPhysicalDeviceVulkan12Features *existing_vulkan12 = NULL;
   VkBool32 old_timeline_value = VK_FALSE;
+#ifdef __SWITCH2__
+  VkPhysicalDeviceShaderFloat16Int8Features fp16_feature = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES,
+      .pNext = NULL,
+      .shaderFloat16 = VK_TRUE,
+  };
+  VkPhysicalDeviceShaderFloat16Int8Features *existing_fp16 = NULL;
+  VkBool32 old_fp16_value = VK_FALSE;
+  int fp16_enabled = 0;
+#endif
 
   const char **extensions = NULL;
+  uint32_t ext_count = create_info->enabledExtensionCount;
 
   if (configure_lsfg) {
     configuration_error = find_lsfg_main_queue_family(
@@ -445,21 +437,90 @@ vkCreateDevice_shim(VkPhysicalDevice physical_device,
         configuration_error = VK_ERROR_EXTENSION_NOT_PRESENT;
         configure_lsfg = 0;
       } else {
-        extensions = malloc(sizeof(*extensions) *
-                            (create_info->enabledExtensionCount + 1));
+        extensions = malloc(sizeof(*extensions) * (ext_count + 2));
         if (!extensions) {
           configuration_error = VK_ERROR_OUT_OF_HOST_MEMORY;
           configure_lsfg = 0;
         } else {
           for (uint32_t i = 0; i < create_info->enabledExtensionCount; ++i)
             extensions[i] = create_info->ppEnabledExtensionNames[i];
-          extensions[create_info->enabledExtensionCount] =
-              VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME;
-          modified.enabledExtensionCount = create_info->enabledExtensionCount + 1;
+          extensions[ext_count++] = VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME;
+          modified.enabledExtensionCount = ext_count;
           modified.ppEnabledExtensionNames = extensions;
         }
       }
     }
+#ifdef __SWITCH2__
+    if (configure_lsfg && SwitchLSFG_WantsFp16() && tracked_instance) {
+      PFN_vkGetPhysicalDeviceFeatures2 get_f2 =
+          (PFN_vkGetPhysicalDeviceFeatures2)vkGetInstanceProcAddr(
+              tracked_instance, "vkGetPhysicalDeviceFeatures2");
+      if (!get_f2) {
+        get_f2 = (PFN_vkGetPhysicalDeviceFeatures2)vkGetInstanceProcAddr(
+            tracked_instance, "vkGetPhysicalDeviceFeatures2KHR");
+      }
+      int ext_ok = 1;
+      int need_fp16_ext = 0;
+      if (tracked_instance_api < VK_API_VERSION_1_2 &&
+          !extension_enabled(create_info, VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME)) {
+        if (has_device_extension(physical_device, VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME))
+          need_fp16_ext = 1;
+        else
+          ext_ok = 0;
+      }
+      if (get_f2 && ext_ok) {
+        VkPhysicalDeviceShaderFloat16Int8Features probe_fp16 = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES,
+        };
+        VkPhysicalDeviceFeatures2 probe = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+            .pNext = &probe_fp16,
+        };
+        get_f2(physical_device, &probe);
+        if (probe_fp16.shaderFloat16 == VK_TRUE) {
+          if (need_fp16_ext) {
+            if (!extensions) {
+              extensions = malloc(sizeof(*extensions) * (ext_count + 1));
+              if (extensions) {
+                for (uint32_t i = 0; i < ext_count; ++i)
+                  extensions[i] = create_info->ppEnabledExtensionNames[i];
+              }
+            }
+            if (extensions) {
+              extensions[ext_count++] = VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME;
+              modified.enabledExtensionCount = ext_count;
+              modified.ppEnabledExtensionNames = extensions;
+            } else {
+              ext_ok = 0;
+            }
+          }
+          if (ext_ok) {
+            if (existing_vulkan12) {
+              old_fp16_value = existing_vulkan12->shaderFloat16;
+              existing_vulkan12->shaderFloat16 = VK_TRUE;
+              fp16_enabled = 1;
+            } else {
+              for (const VkBaseInStructure *next = create_info->pNext;
+                   next; next = next->pNext) {
+                if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES) {
+                  existing_fp16 = (VkPhysicalDeviceShaderFloat16Int8Features *)(uintptr_t)next;
+                  old_fp16_value = existing_fp16->shaderFloat16;
+                  existing_fp16->shaderFloat16 = VK_TRUE;
+                  fp16_enabled = 1;
+                  break;
+                }
+              }
+              if (!existing_fp16) {
+                fp16_feature.pNext = (void *)modified.pNext;
+                modified.pNext = &fp16_feature;
+                fp16_enabled = 1;
+              }
+            }
+          }
+        }
+      }
+    }
+#endif
   }
 
   /* A late setup failure must leave the application's original feature chain
@@ -469,6 +530,13 @@ vkCreateDevice_shim(VkPhysicalDevice physical_device,
       existing_timeline->timelineSemaphore = old_timeline_value;
     if (existing_vulkan12)
       existing_vulkan12->timelineSemaphore = old_timeline_value;
+#ifdef __SWITCH2__
+    if (fp16_enabled) {
+      if (existing_vulkan12) existing_vulkan12->shaderFloat16 = old_fp16_value;
+      if (existing_fp16) existing_fp16->shaderFloat16 = old_fp16_value;
+      fp16_enabled = 0;
+    }
+#endif
   }
 
   if (prepare_lsfg && !configure_lsfg) {
@@ -481,9 +549,16 @@ vkCreateDevice_shim(VkPhysicalDevice physical_device,
 
   if (existing_timeline) existing_timeline->timelineSemaphore = old_timeline_value;
   if (existing_vulkan12) existing_vulkan12->timelineSemaphore = old_timeline_value;
+#ifdef __SWITCH2__
+  if (fp16_enabled) {
+    if (existing_vulkan12) existing_vulkan12->shaderFloat16 = old_fp16_value;
+    if (existing_fp16) existing_fp16->shaderFloat16 = old_fp16_value;
+  }
+#endif
   free(extensions);
 
   lsfg_device_capable = 0;
+  lsfg_device_fp16_enabled = 0;
   if (result == VK_SUCCESS) {
     tracked_physical_device = physical_device;
     tracked_device = *out;
@@ -494,6 +569,9 @@ vkCreateDevice_shim(VkPhysicalDevice physical_device,
     if (configure_lsfg && augmented) {
       lsfg_main_queue_family = main_family;
       lsfg_device_capable = 1;
+#ifdef __SWITCH2__
+      lsfg_device_fp16_enabled = fp16_enabled;
+#endif
     }
   }
 #ifdef NETHERSX2_VK_DIAGNOSTIC
@@ -608,8 +686,9 @@ vkCreateSwapchainKHR_shim(VkDevice device,
     reset_tracked_swapchain();
 
   VkSwapchainCreateInfoKHR modified = *create_info;
+  int transfer_compatible = 0;
   int compatible = 0;
-  const int requested = lsfg_requested();
+  const int requested = SwitchLSFG_IsEnabled() ? 1 : 0;
   const int want_lsfg = lsfg_device_capable;
   const char *dll_path = lsfg_dll_path();
   const int have_dll = want_lsfg && file_readable(dll_path);
@@ -617,7 +696,7 @@ vkCreateSwapchainKHR_shim(VkDevice device,
   if (requested && (!want_lsfg || !have_dll))
     return VK_ERROR_FEATURE_NOT_PRESENT;
 
-  if (have_dll) {
+  if (tracked_physical_device) {
     VkSurfaceCapabilitiesKHR capabilities;
     VkFormatProperties swapchain_properties;
     VkFormatProperties rgba_properties;
@@ -631,33 +710,40 @@ vkCreateSwapchainKHR_shim(VkDevice device,
         VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     const VkFormatFeatureFlags copy_features =
         VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
-    const int queues_valid =
-        lsfg_main_queue_family != VK_QUEUE_FAMILY_IGNORED;
-    if (cap_result == VK_SUCCESS && queues_valid &&
+    if (cap_result == VK_SUCCESS &&
         (capabilities.supportedUsageFlags & transfer_usage) == transfer_usage &&
         (swapchain_properties.optimalTilingFeatures & copy_features) == copy_features &&
         (rgba_properties.optimalTilingFeatures & copy_features) == copy_features) {
+      /* Enable transfer usage so MAKO Scaler/SMAA work even without Lossless.dll. */
       modified.imageUsage |= transfer_usage;
-      // Give the doubled FIFO stream all image headroom exposed by VI.
-      uint32_t desired = modified.minImageCount + 2;
-      if (capabilities.maxImageCount && desired > capabilities.maxImageCount)
-        desired = capabilities.maxImageCount;
-      if (desired > modified.minImageCount) modified.minImageCount = desired;
-      modified.presentMode = VK_PRESENT_MODE_FIFO_KHR;
-      compatible = 1;
+      transfer_compatible = 1;
+      const int queues_valid = lsfg_main_queue_family != VK_QUEUE_FAMILY_IGNORED;
+      if (have_dll && queues_valid) {
+        /* Give the FIFO stream all image headroom exposed by VI (clamped for Switch 2). */
+        uint32_t desired = modified.minImageCount + 2;
+        if (capabilities.maxImageCount && desired > capabilities.maxImageCount)
+          desired = capabilities.maxImageCount;
+        if (desired > modified.minImageCount) modified.minImageCount = desired;
+        modified.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+        compatible = 1;
+      }
     }
   }
 
   if (requested && want_lsfg && have_dll && !compatible)
     return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
-  VkResult result = create_fn(device, compatible ? &modified : create_info, alloc, out);
+  VkResult result = create_fn(device, transfer_compatible ? &modified : create_info, alloc, out);
   if (result == VK_SUCCESS) {
     reset_tracked_swapchain();
     tracked_swapchain = *out;
     tracked_swapchain_extent = create_info->imageExtent;
+    tracked_swapchain_format = create_info->imageFormat;
+    tracked_swapchain_transfer_compatible = transfer_compatible;
     tracked_swapchain_lsfg_compatible = compatible;
-    __atomic_store_n(&lsfg_runtime_available, compatible, __ATOMIC_RELEASE);
+    if (compatible && !lsfg_scheduler)
+      lsfg_scheduler = SwitchLSFG_SchedulerCreate();
+    SwitchLSFG_SetStatus(compatible != 0, false, false);
   }
 #ifdef NETHERSX2_VK_DIAGNOSTIC
   vk_diag_note("vkCreateSwapchainKHR end result=%d swapchain=%p compatible=%d actual_usage=0x%x actual_images=%u actual_mode=%u",
@@ -688,11 +774,16 @@ vkDestroyDevice_shim(VkDevice device, const VkAllocationCallbacks *alloc) {
 #endif
   if (device == tracked_device) {
     reset_tracked_swapchain();
+    if (lsfg_scheduler) {
+      SwitchLSFG_SchedulerDestroy(lsfg_scheduler);
+      lsfg_scheduler = NULL;
+    }
     tracked_device = VK_NULL_HANDLE;
     tracked_physical_device = VK_NULL_HANDLE;
     tracked_queue_count = 0;
     lsfg_main_queue_family = VK_QUEUE_FAMILY_IGNORED;
     lsfg_device_capable = 0;
+    lsfg_device_fp16_enabled = 0;
   }
   PFN_vkDestroyDevice destroy_fn = real_destroy_device ?
       real_destroy_device : vkDestroyDevice;
@@ -702,11 +793,12 @@ vkDestroyDevice_shim(VkDevice device, const VkAllocationCallbacks *alloc) {
 // present counter (main.c reads vk_present_count).
 static PFN_vkQueuePresentKHR real_qpresent = NULL;
 
-static void saltynx_present_result(const VkPresentInfoKHR *info, VkResult result) {
+static void saltynx_present_result(const VkPresentInfoKHR *info, VkResult result,
+                                   uint32_t generated_count) {
   if ((result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) && info &&
       info->swapchainCount == 1 && info->pSwapchains &&
       info->pSwapchains[0] == tracked_swapchain) {
-    saltynx_frame(3);
+    saltynx_frame_count(3, 1u + generated_count);
   }
 }
 
@@ -714,7 +806,7 @@ static VkResult
 vkQueuePresentKHR_native(VkQueue queue, const VkPresentInfoKHR *present_info) {
   PFN_vkQueuePresentKHR present = real_qpresent ? real_qpresent : vkQueuePresentKHR;
   VkResult result = present(queue, present_info);
-  saltynx_present_result(present_info, result);
+  saltynx_present_result(present_info, result, 0u);
 #ifdef NETHERSX2_VK_DIAGNOSTIC
   if (vk_present_count <= 4 || result != VK_SUCCESS)
     vk_diag_note("vkQueuePresentKHR call=%d swaps=%u result=%d",
@@ -724,7 +816,64 @@ vkQueuePresentKHR_native(VkQueue queue, const VkPresentInfoKHR *present_info) {
   return result;
 }
 
-static int lsfg_try_create(VkQueue queue) {
+static VkImage *fetch_swapchain_images(uint32_t *out_count) {
+  PFN_vkGetSwapchainImagesKHR get_images = real_get_swapchain_images ?
+      real_get_swapchain_images : vkGetSwapchainImagesKHR;
+  uint32_t image_count = 0;
+  if (get_images(tracked_device, tracked_swapchain, &image_count, NULL) != VK_SUCCESS ||
+      image_count == 0)
+    return NULL;
+  VkImage *images = malloc(sizeof(*images) * image_count);
+  if (!images) return NULL;
+  VkResult r = get_images(tracked_device, tracked_swapchain, &image_count, images);
+  if (r != VK_SUCCESS && r != VK_INCOMPLETE) {
+    free(images);
+    return NULL;
+  }
+  *out_count = image_count;
+  return images;
+}
+
+static int mako_try_create(VkQueue queue) {
+  if (mako_runtime) return 1;
+  if (mako_init_attempted || !tracked_swapchain_transfer_compatible ||
+      !tracked_device || !tracked_physical_device || !tracked_instance)
+    return 0;
+  mako_init_attempted = 1;
+  uint32_t queue_family = 0;
+  if (!find_queue_family(queue, &queue_family)) return 0;
+
+  uint32_t image_count = 0;
+  VkImage *images = fetch_swapchain_images(&image_count);
+  if (!images) return 0;
+
+  MakoVkCreateInfo info = {
+      .instance = tracked_instance,
+      .physical_device = tracked_physical_device,
+      .device = tracked_device,
+      .queue = queue,
+      .queue_family_index = queue_family,
+      .get_instance_proc_addr = vkGetInstanceProcAddr,
+      .extent = tracked_swapchain_extent,
+      .swapchain_format = tracked_swapchain_format,
+      .swapchain_images = images,
+      .swapchain_image_count = image_count,
+  };
+  mako_runtime = mako_vk_create(&info);
+  free(images);
+  return mako_runtime != NULL;
+}
+
+static int lsfg_try_create(VkQueue queue, const LsfgStateC *state, uint32_t capacity) {
+  const bool allow_fp16 = state->fp16 && (lsfg_device_fp16_enabled != 0);
+  if (lsfg_runtime &&
+      (lsfg_runtime_capacity != capacity ||
+       lsfg_runtime_flow_scale != state->flow_scale ||
+       lsfg_runtime_performance != state->performance ||
+       lsfg_runtime_fp16 != allow_fp16)) {
+    lsfg_destroy_runtime();
+    lsfg_init_attempted = 0;
+  }
   if (lsfg_runtime) return 1;
   if (lsfg_init_attempted || !tracked_swapchain_lsfg_compatible ||
       !tracked_device || !tracked_physical_device || !tracked_instance)
@@ -735,24 +884,12 @@ static int lsfg_try_create(VkQueue queue) {
   if (!find_queue_family(queue, &queue_family)) return 0;
   if (queue_family != lsfg_main_queue_family) return 0;
 
-  PFN_vkGetSwapchainImagesKHR get_images = real_get_swapchain_images ?
-      real_get_swapchain_images : vkGetSwapchainImagesKHR;
   uint32_t image_count = 0;
-  VkResult result = get_images(tracked_device, tracked_swapchain,
-                               &image_count, NULL);
-  if (result != VK_SUCCESS || image_count < 3) return 0;
-
-  VkImage *images = malloc(sizeof(*images) * image_count);
-  if (!images) return 0;
-  result = get_images(tracked_device, tracked_swapchain, &image_count, images);
-  if (result != VK_SUCCESS && result != VK_INCOMPLETE) {
+  VkImage *images = fetch_swapchain_images(&image_count);
+  if (!images || image_count < 3) {
     free(images);
     return 0;
   }
-
-  float flow_scale = prefs_get_float("Wrapper/LSFGFlowScale", 0.25f);
-  if (flow_scale != 0.25f && flow_scale != 0.5f)
-    flow_scale = 0.25f;
 
   LsfgNxCreateInfo info = {
       .instance = tracked_instance,
@@ -766,90 +903,122 @@ static int lsfg_try_create(VkQueue queue) {
       .swapchain_images = images,
       .swapchain_image_count = image_count,
       .shader_dll_path = lsfg_dll_path(),
-      .flow_scale = flow_scale,
-      .performance_mode = prefs_get_bool("Wrapper/LSFGPerformance", true),
+      .pipeline_cache_path = SwitchLSFG_VkPipelineCachePath(),
+      .flow_scale = state->flow_scale,
+      .performance_mode = state->performance,
+      .max_generated_frames = capacity,
+      .allow_fp16 = allow_fp16,
   };
   lsfg_runtime = lsfg_nx_create(&info);
   free(images);
-
+  if (lsfg_runtime) {
+    lsfg_runtime_capacity = capacity;
+    lsfg_runtime_flow_scale = state->flow_scale;
+    lsfg_runtime_performance = state->performance;
+    lsfg_runtime_fp16 = allow_fp16;
+  }
   return lsfg_runtime != NULL;
 }
 
 static VkResult VKAPI_CALL
 vkQueuePresentKHR_shim(VkQueue q, const VkPresentInfoKHR *pi) {
   ++vk_present_count;
-#ifdef NETHERSX2_VK_DIAGNOSTIC
-  if (vk_present_count <= 4)
-    vk_diag_note("vkQueuePresentKHR enter call=%d waits=%u swaps=%u lsfg=%d",
-                 vk_present_count, pi ? pi->waitSemaphoreCount : 0,
-                 pi ? pi->swapchainCount : 0, lsfg_requested());
-#endif
-  const int requested = lsfg_requested();
-  uint64_t source_interval = 0;
+  const int matches_swapchain = (pi && pi->swapchainCount == 1 && pi->pSwapchains &&
+                                 pi->pSwapchains[0] == tracked_swapchain && pi->pImageIndices);
+  const VkPresentInfoKHR *active_pi = pi;
+  VkPresentInfoKHR post_pi;
+  VkSemaphore mako_done_sem = VK_NULL_HANDLE;
 
-  /* FIFO back-pressure invalidates source timing after generation starts. */
-  if (!requested || lsfg_rate_decision != 0)
-    source_interval = lsfg_observe_source_present();
-
-  if (requested != lsfg_previous_requested) {
-    if (requested) {
-      lsfg_rate_decision = lsfg_source_samples >= 8 ?
-          (lsfg_source_is_high_rate() ? 1 : 0) : -1;
-      lsfg_high_fps_slow_samples = 0;
-    } else {
-      lsfg_rate_decision = -1;
-      lsfg_last_source_present_ns = 0;
-      lsfg_source_interval_ns = 0.0;
-      lsfg_source_samples = 0;
-      lsfg_high_fps_slow_samples = 0;
+  /* Open MAKO SMAA 1x HIGH + Spatial Scaler (1:1 sharpened reconstruction) run
+   * independently of Lossless.dll and ahead of LSFG. */
+  const bool want_smaa = SwitchLSFG_GetMakoSMAA();
+  const bool want_scaler = SwitchLSFG_GetMakoScaler();
+  if (matches_swapchain && (want_smaa || want_scaler) &&
+      tracked_swapchain_transfer_compatible) {
+    if (mako_try_create(q) &&
+        mako_vk_apply(mako_runtime, q, pi->pImageIndices[0],
+                      pi->waitSemaphoreCount, pi->pWaitSemaphores,
+                      want_smaa, want_scaler,
+                      (float)SwitchLSFG_GetMakoSharpness() * 0.01f,
+                      &mako_done_sem)) {
+      post_pi = *pi;
+      post_pi.waitSemaphoreCount = 1;
+      post_pi.pWaitSemaphores = &mako_done_sem;
+      active_pi = &post_pi;
     }
-    lsfg_previous_requested = requested;
+  } else if (!want_smaa && !want_scaler && mako_runtime) {
+    mako_destroy_runtime();
+    mako_init_attempted = 0;
   }
 
-  if (!requested && lsfg_runtime) {
+  LsfgStateC state;
+  SwitchLSFG_PollStateC(&state);
+  if (state.reset_session) {
     lsfg_destroy_runtime();
     lsfg_init_attempted = 0;
+    if (lsfg_scheduler) SwitchLSFG_SchedulerReset(lsfg_scheduler);
   }
 
-  if (requested && lsfg_rate_decision < 0 && lsfg_source_samples >= 8)
-    lsfg_rate_decision = lsfg_source_is_high_rate() ? 1 : 0;
+  const int generated_last = lsfg_generated_last;
+  lsfg_generated_last = 0;
+  if (!matches_swapchain || !tracked_swapchain_lsfg_compatible || !lsfg_scheduler)
+    return vkQueuePresentKHR_native(q, active_pi);
 
-  if (requested && lsfg_rate_decision == 1) {
-    /* Engage LSFG after a sustained transition from 50/60 to 25/30 FPS. */
-    if (source_interval >= UINT64_C(31500000))
-      ++lsfg_high_fps_slow_samples;
-    else if (source_interval)
-      lsfg_high_fps_slow_samples = 0;
-    if (lsfg_high_fps_slow_samples < 16)
-      return vkQueuePresentKHR_native(q, pi);
-    lsfg_rate_decision = 0;
-    lsfg_high_fps_slow_samples = 0;
-  }
+  const uint32_t display_hz = SwitchLSFG_DisplayRefreshHz();
+  SwitchLSFG_SchedulerConfigure(lsfg_scheduler, state.mode, state.multiplier,
+                                state.target_fps, display_hz);
+  LsfgFramePlanC plan;
+  SwitchLSFG_SchedulerEvaluate(lsfg_scheduler, lsfg_monotonic_sec(),
+                               state.active, true, state.speed_control_state,
+                               state.reset_session, &plan);
 
-  /* Keep native presentation active until source-rate classification completes. */
-  if (requested && lsfg_rate_decision < 0)
-    return vkQueuePresentKHR_native(q, pi);
-
-  if (pi && pi->swapchainCount == 1 && pi->pSwapchains &&
-      pi->pSwapchains[0] == tracked_swapchain &&
-      requested) {
-    if (!tracked_swapchain_lsfg_compatible || !lsfg_try_create(q))
-      return VK_ERROR_INITIALIZATION_FAILED;
-    VkResult result = VK_ERROR_INITIALIZATION_FAILED;
-    if (lsfg_nx_present(lsfg_runtime, q, pi, &result)) {
-      saltynx_present_result(pi, result);
-#ifdef NETHERSX2_VK_DIAGNOSTIC
-      if (vk_present_count <= 4 || result != VK_SUCCESS)
-        vk_diag_note("lsfg present call=%d result=%d", vk_present_count, result);
-#endif
-      return result;
+  if (!state.active) {
+    if (!state.enabled && lsfg_runtime) {
+      lsfg_destroy_runtime();
+      lsfg_init_attempted = 0;
     }
-#ifdef NETHERSX2_VK_DIAGNOSTIC
-    vk_diag_note("lsfg present call=%d failed before queue", vk_present_count);
-#endif
-    return VK_ERROR_INITIALIZATION_FAILED;
+    SwitchLSFG_SetStatus(true, false, false);
+    return vkQueuePresentKHR_native(q, active_pi);
   }
-  return vkQueuePresentKHR_native(q, pi);
+
+  if (!plan.update_history) {
+    SwitchLSFG_SetStatus(true, plan.high_rate_passthrough, false);
+    return vkQueuePresentKHR_native(q, active_pi);
+  }
+
+  SwitchLSFG_SetStatus(true, plan.high_rate_passthrough, false);
+  const uint32_t capacity = SwitchLSFG_RequiredGeneratedCapacity(
+      state.mode, state.multiplier, display_hz);
+  const int fresh_runtime = (lsfg_runtime == NULL);
+  if (!lsfg_try_create(q, &state, capacity)) {
+    SwitchLSFG_SetStatus(false, false, false);
+    return vkQueuePresentKHR_native(q, active_pi);
+  }
+  if (!fresh_runtime && (!generated_last || plan.reset_history))
+    lsfg_nx_reset_history(lsfg_runtime);
+
+  uint32_t generated_presented = 0;
+  VkResult result = VK_ERROR_INITIALIZATION_FAILED;
+  if (lsfg_nx_present(lsfg_runtime, q, active_pi,
+                      plan.count ? plan.timestamps : NULL, plan.count,
+                      &generated_presented, &result)) {
+    if (result == VK_ERROR_INITIALIZATION_FAILED) {
+      lsfg_destroy_runtime();
+      SwitchLSFG_SetStatus(false, false, false);
+      saltynx_present_result(active_pi, result, 0u);
+      return VK_ERROR_OUT_OF_DATE_KHR;
+    }
+    saltynx_present_result(active_pi, result, generated_presented);
+    lsfg_generated_last = 1;
+#ifdef NETHERSX2_VK_DIAGNOSTIC
+    if (vk_present_count <= 4 || result != VK_SUCCESS)
+      vk_diag_note("lsfg present call=%d gen=%u result=%d",
+                   vk_present_count, generated_presented, result);
+#endif
+    return result;
+  }
+  SwitchLSFG_SetStatus(false, false, false);
+  return vkQueuePresentKHR_native(q, active_pi);
 }
 
 // memory-budget override (the black-screen fix -- see file header).
@@ -1039,9 +1208,9 @@ vkCreateInstance_hook(const VkInstanceCreateInfo *ci,
     vk_diag_note("instance extension[%u]=%s", i,
                  ci->ppEnabledExtensionNames[i]);
 #endif
-  int lsfg_launch_prepared =
-      prefs_get_bool("Wrapper/LSFGEnabled", false) &&
-      file_readable(lsfg_dll_path());
+  if (!SwitchLSFG_IsConfigured())
+    SwitchLSFG_Configure(false);
+  int lsfg_launch_prepared = SwitchLSFG_IsPrepared() ? 1 : 0;
 
   uint32_t n = ci->enabledExtensionCount;
   const char **ext = malloc(sizeof(char *) * (n ? n : 1));
@@ -1064,6 +1233,7 @@ vkCreateInstance_hook(const VkInstanceCreateInfo *ci,
     tracked_queue_count = 0;
     lsfg_main_queue_family = VK_QUEUE_FAMILY_IGNORED;
     lsfg_device_capable = 0;
+    lsfg_device_fp16_enabled = 0;
     lsfg_session_prepared = lsfg_launch_prepared;
 #ifdef NETHERSX2_VK_DIAGNOSTIC
     vk_diag_submit_calls = 0;

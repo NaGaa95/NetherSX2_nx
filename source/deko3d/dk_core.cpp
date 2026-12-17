@@ -377,6 +377,7 @@ extern "C" void dk_native_shutdown(void) {
 
   if (gpu().device()) gpu().finish();
   ui_shutdown();
+  mako_shutdown();
   lsfg_shutdown();
   native_device_shutdown();
   texture_shutdown();

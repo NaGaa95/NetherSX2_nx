@@ -1,4 +1,6 @@
 #include "dk_native.h"
+#include "dk_mako.h"
+#include "../lsfg/SwitchLSFG.h"
 #include "../saltynx.h"
 #include "dk_vertex_format.h"
 #include "dk_utility_target.h"
@@ -448,8 +450,12 @@ void destroy_native_device(void *core) {
 void native_device_shutdown() {
   if (!gpu().device()) return;
 
-  if (!device.core && !device.dummy && device.transient.empty()) return;
+  if (!device.core && !device.dummy && device.transient.empty()) {
+    mako_shutdown();
+    return;
+  }
   gpu().finish();
+  mako_shutdown();
   for (NativeTexture *value : device.transient) destroy_texture(value);
   destroy_texture(device.dummy);
   device = {};
@@ -799,14 +805,56 @@ void present_rect(void *, TextureAbi *source, const FloatRect *sr, TextureAbi *d
   if (!target) return;
   if (!destination && source->width > 0 && source->height > 0)
     saltynx_set_resolution(source->width, source->height);
+  NativeTexture *current = texture(source);
+  FloatRect eff_sr = *sr;
+  int eff_w = source->width;
+  int eff_h = source->height;
+  if (!destination && current && current->image &&
+      current->image->format == DkImageFormat_RGBA8_Unorm &&
+      eff_w > 0 && eff_h > 0) {
+    const SwitchMakoPostConfig mako = SwitchLSFG_GetMakoPostConfig();
+    if (mako.smaa_enabled) {
+      if (NativeTexture *smaa = mako_apply_smaa(current))
+        current = smaa;
+    }
+    if (mako.scaler_enabled) {
+      const float u_min = std::clamp(std::min(eff_sr.x, eff_sr.z), 0.0f, 1.0f);
+      const float u_max = std::clamp(std::max(eff_sr.x, eff_sr.z), 0.0f, 1.0f);
+      const float v_min = std::clamp(std::min(eff_sr.y, eff_sr.w), 0.0f, 1.0f);
+      const float v_max = std::clamp(std::max(eff_sr.y, eff_sr.w), 0.0f, 1.0f);
+      const int sx0 = std::clamp(int(std::floor(u_min * eff_w)), 0, eff_w - 1);
+      const int sy0 = std::clamp(int(std::floor(v_min * eff_h)), 0, eff_h - 1);
+      const int sx1 = std::clamp(int(std::ceil(u_max * eff_w)), sx0 + 1, eff_w);
+      const int sy1 = std::clamp(int(std::ceil(v_max * eff_h)), sy0 + 1, eff_h);
+      const int sw = sx1 - sx0;
+      const int sh = sy1 - sy0;
+      const int dw = int(std::ceil(std::fabs(dr->z - dr->x)));
+      const int dh = int(std::ceil(std::fabs(dr->w - dr->y)));
+      if (dw > 0 && dh > 0 && dw <= int(target->width) * 2 && dh <= int(target->height) * 2 &&
+          (sw < dw || sh < dh)) {
+        if (NativeTexture *scaled = mako_apply_scale(
+                current, {sx0, sy0, sx1, sy1}, uint32_t(dw), uint32_t(dh),
+                float(mako.scaler_sharpness) * 0.01f)) {
+          current = scaled;
+          const bool flip_x = eff_sr.x > eff_sr.z;
+          const bool flip_y = eff_sr.y > eff_sr.w;
+          eff_sr = {flip_x ? 1.0f : 0.0f, flip_y ? 1.0f : 0.0f,
+                    flip_x ? 0.0f : 1.0f, flip_y ? 0.0f : 1.0f};
+          eff_w = dw;
+          eff_h = dh;
+        }
+      }
+    }
+  }
   auto pixel = utility_kernel("shaders/opengl/present.glsl", names[shader], DkStage_Fragment);
-  const float src_size[]{(sr->z - sr->x) * source->width, (sr->w - sr->y) * source->height};
+  const float src_size[]{std::fabs(eff_sr.z - eff_sr.x) * eff_w,
+                         std::fabs(eff_sr.w - eff_sr.y) * eff_h};
   const float dst_size[]{dr->z - dr->x, dr->w - dr->y};
   const float resolution[]{float(target->width), float(target->height)};
   const float reciprocal[]{1.0f / target->width, 1.0f / target->height};
-  const float source_resolution[]{float(source->width), float(source->height)};
-  const float source_reciprocal[]{1.0f / source->width, 1.0f / source->height};
-  pixel->uniform("u_source_rect", sr, sizeof(*sr));
+  const float source_resolution[]{float(eff_w), float(eff_h)};
+  const float source_reciprocal[]{1.0f / eff_w, 1.0f / eff_h};
+  pixel->uniform("u_source_rect", &eff_sr, sizeof(eff_sr));
   pixel->uniform("u_target_rect", dr, sizeof(*dr));
   pixel->uniform("u_source_size", src_size, sizeof(src_size));
   pixel->uniform("u_target_size", dst_size, sizeof(dst_size));
@@ -816,8 +864,8 @@ void present_rect(void *, TextureAbi *source, const FloatRect *sr, TextureAbi *d
   pixel->uniform("u_rcp_source_resolution", source_reciprocal, sizeof(source_reciprocal));
   pixel->uniform("u_time", &time, sizeof(time));
 
-  const FloatRect flipped{sr->x, sr->w, sr->z, sr->y};
-  draw_rect(texture(source), flipped, target, *dr, pixel, linear);
+  const FloatRect flipped{eff_sr.x, eff_sr.w, eff_sr.z, eff_sr.y};
+  draw_rect(current, flipped, target, *dr, pixel, linear);
 }
 
 void update_clut(void *, TextureAbi *source, unsigned x, unsigned y, TextureAbi *destination,

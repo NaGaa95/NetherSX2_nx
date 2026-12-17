@@ -766,6 +766,9 @@ static void apply_ps2_stick(int controller, const PadConfig *config, const PadSt
 typedef enum {
   QUICK_MENU_CLOSED,
   QUICK_MENU_MAIN,
+#ifdef USE_FRAME_GENERATION
+  QUICK_MENU_FRAMEGEN,
+#endif
   QUICK_MENU_FRAMERATE,
   QUICK_MENU_DISC,
   QUICK_MENU_CHEATS,
@@ -823,7 +826,98 @@ static int g_quick_menu_ee_cycle_skip;
 static int g_quick_menu_restore_messages;
 static int g_quick_menu_ready;
 #ifdef USE_FRAME_GENERATION
-static int g_quick_menu_lsfg_enabled;
+static int g_quick_menu_lsfg_selection;
+static int g_quick_menu_lsfg_last_preparing;
+
+typedef enum {
+  QUICK_FG_TOGGLE,
+  QUICK_FG_STATUS,
+  QUICK_FG_MODE,
+  QUICK_FG_MULTIPLIER,
+  QUICK_FG_TARGET_FPS,
+  QUICK_FG_FLOW,
+  QUICK_FG_PERFORMANCE,
+#ifdef __SWITCH2__
+  QUICK_FG_FP16,
+#endif
+  QUICK_FG_MAKO_SCALER,
+  QUICK_FG_MAKO_SHARPNESS,
+  QUICK_FG_MAKO_SMAA,
+  QUICK_FG_BACK,
+  QUICK_FG_MAX
+} QuickMenuFrameGenItem;
+
+static void quick_menu_sync_lsfg_game_state(void) {
+  const bool in_game = (g_quick_menu_mode == QUICK_MENU_CLOSED);
+  const bool fast_forward = (g_turbo_active != 0) || (g_quick_menu_limiter_unlimited != 0);
+  SwitchLSFG_SetGameState(in_game, fast_forward);
+}
+
+static int quick_menu_fg_build_rows(QuickMenuFrameGenItem *rows, int cap) {
+  const bool fixed = (SwitchLSFG_GetMode() == LSFG_MODE_FIXED);
+  int n = 0;
+  if (n < cap) rows[n++] = QUICK_FG_TOGGLE;
+  if (n < cap) rows[n++] = QUICK_FG_STATUS;
+  if (n < cap) rows[n++] = QUICK_FG_MODE;
+  if (fixed && n < cap) rows[n++] = QUICK_FG_MULTIPLIER;
+  if (!fixed && n < cap) rows[n++] = QUICK_FG_TARGET_FPS;
+  if (n < cap) rows[n++] = QUICK_FG_FLOW;
+  if (n < cap) rows[n++] = QUICK_FG_PERFORMANCE;
+#ifdef __SWITCH2__
+  if (n < cap) rows[n++] = QUICK_FG_FP16;
+#endif
+  if (n < cap) rows[n++] = QUICK_FG_MAKO_SCALER;
+  if (n < cap) rows[n++] = QUICK_FG_MAKO_SHARPNESS;
+  if (n < cap) rows[n++] = QUICK_FG_MAKO_SMAA;
+  if (n < cap) rows[n++] = QUICK_FG_BACK;
+  return n;
+}
+
+static bool quick_menu_fg_item_enabled(QuickMenuFrameGenItem item) {
+  const bool prepared = SwitchLSFG_IsPrepared();
+  switch (item) {
+    case QUICK_FG_STATUS:
+      return false;
+    case QUICK_FG_TOGGLE:
+      return prepared && SwitchLSFG_IsAvailable();
+    case QUICK_FG_MODE:
+    case QUICK_FG_MULTIPLIER:
+    case QUICK_FG_TARGET_FPS:
+    case QUICK_FG_FLOW:
+    case QUICK_FG_PERFORMANCE:
+#ifdef __SWITCH2__
+    case QUICK_FG_FP16:
+#endif
+      return prepared;
+    case QUICK_FG_MAKO_SHARPNESS:
+      return SwitchLSFG_GetMakoScaler();
+    default:
+      return true;
+  }
+}
+
+static void quick_menu_fg_summary(char *out, size_t size) {
+  if (SwitchLSFG_IsEnabled()) {
+    if (SwitchLSFG_IsPreparing())
+      snprintf(out, size, "Preparing...");
+    else if (SwitchLSFG_IsHighRatePassthrough())
+      snprintf(out, size, "Native");
+    else if (SwitchLSFG_GetMode() == LSFG_MODE_FIXED)
+      snprintf(out, size, "Fixed %ux", SwitchLSFG_GetMultiplier());
+    else {
+      const uint32_t target = SwitchLSFG_GetTargetFps();
+      if (target > 0) snprintf(out, size, "Adaptive %u", target);
+      else snprintf(out, size, "Adaptive");
+    }
+    return;
+  }
+  const bool scaler = SwitchLSFG_GetMakoScaler();
+  const bool smaa = SwitchLSFG_GetMakoSMAA();
+  if (scaler && smaa) snprintf(out, size, "Scaler + SMAA");
+  else if (scaler) snprintf(out, size, "MAKO Scaler");
+  else if (smaa) snprintf(out, size, "MAKO SMAA");
+  else snprintf(out, size, "Off");
+}
 #endif
 
 static const char *const g_ee_cycle_rate_labels[] = {
@@ -895,7 +989,7 @@ static bool quick_menu_item_available(int item) {
   if (item == QUICK_ITEM_ACHIEVEMENTS)
     return nl.isCheevosActive && nl.getCheevoList;
 #ifdef USE_FRAME_GENERATION
-  if (item == QUICK_ITEM_LSFG) return vk_lsfg_is_available();
+  if (item == QUICK_ITEM_LSFG) return true;
 #else
   (void)item;
 #endif
@@ -929,13 +1023,9 @@ static void quick_menu_draw_main(void) {
       text_append(text, sizeof(text), "%s%s: %d\n", marker, labels[i], g_quick_menu_slot);
 #ifdef USE_FRAME_GENERATION
     else if (i == QUICK_ITEM_LSFG) {
-      if (!vk_lsfg_is_available())
-        text_append(text, sizeof(text), "  %s: Disabled\n", labels[i]);
-      else
-        text_append(text, sizeof(text), "%s%s: %s\n", marker, labels[i],
-                    !g_quick_menu_lsfg_enabled ? "Off" :
-                    (vk_lsfg_is_high_fps_passthrough() ?
-                        "On (native FPS protected)" : "On"));
+      char summary[32];
+      quick_menu_fg_summary(summary, sizeof(summary));
+      text_append(text, sizeof(text), "%s%s: %s >\n", marker, labels[i], summary);
     }
 #endif
     else if (i == QUICK_ITEM_ACHIEVEMENTS) {
@@ -953,6 +1043,191 @@ static void quick_menu_draw_main(void) {
   text_append(text, sizeof(text), "\nA  Select     B  Close     Left/Right  Change");
   quick_menu_message("nethersx2_quick_menu", text, 3600.0f);
 }
+
+#ifdef USE_FRAME_GENERATION
+static void quick_menu_draw_framegen(void) {
+  QuickMenuFrameGenItem rows[QUICK_FG_MAX];
+  const int count = quick_menu_fg_build_rows(rows, QUICK_FG_MAX);
+  if (g_quick_menu_lsfg_selection < 0 || g_quick_menu_lsfg_selection >= count)
+    g_quick_menu_lsfg_selection = 0;
+  char text[1280] = "FRAME GENERATION\n\n";
+  for (int i = 0; i < count; ++i) {
+    const QuickMenuFrameGenItem item = rows[i];
+    const bool enabled = quick_menu_fg_item_enabled(item);
+    const char *marker = (i == g_quick_menu_lsfg_selection) ? "> " : "  ";
+    switch (item) {
+      case QUICK_FG_TOGGLE: {
+        const char *val = "Off";
+        if (!SwitchLSFG_IsInstalled()) val = "Lossless.dll missing";
+        else if (!SwitchLSFG_IsPrepared()) val = "Off in launcher";
+        else if (!SwitchLSFG_IsAvailable()) val = "Unavailable";
+        else if (SwitchLSFG_IsEnabled()) {
+          if (SwitchLSFG_IsPreparing()) val = "Preparing...";
+          else if (SwitchLSFG_IsHighRatePassthrough()) val = "On (native FPS)";
+          else val = "On";
+        }
+        text_append(text, sizeof(text), "%sLSFG: %s\n", marker, val);
+        break;
+      }
+      case QUICK_FG_STATUS:
+        text_append(text, sizeof(text), "  Lossless.dll: %s\n",
+                    SwitchLSFG_IsInstalled() ? "Installed" : "Not installed");
+        break;
+      case QUICK_FG_MODE:
+        text_append(text, sizeof(text), "%sMode: %s%s\n", marker,
+                    SwitchLSFG_GetMode() == LSFG_MODE_FIXED ? "Fixed" : "Adaptive",
+                    enabled ? "" : " (locked)");
+        break;
+      case QUICK_FG_MULTIPLIER:
+        text_append(text, sizeof(text), "%sMultiplier: %ux\n", marker,
+                    SwitchLSFG_GetMultiplier());
+        break;
+      case QUICK_FG_TARGET_FPS: {
+        const uint32_t t = SwitchLSFG_GetTargetFps();
+        if (t == 0) text_append(text, sizeof(text), "%sAdaptive target: Auto (%u Hz)\n",
+                                marker, SwitchLSFG_DisplayRefreshHz());
+        else text_append(text, sizeof(text), "%sAdaptive target: %u FPS\n", marker, t);
+        break;
+      }
+      case QUICK_FG_FLOW: {
+        const float f = SwitchLSFG_GetFlowScale();
+        const char *fl = f >= 1.0f ? "Full" : f >= 0.5f ? "Half" : "Quarter";
+        text_append(text, sizeof(text), "%sFlow resolution: %s\n", marker, fl);
+        break;
+      }
+      case QUICK_FG_PERFORMANCE:
+        text_append(text, sizeof(text), "%sPerformance mode: %s\n", marker,
+                    SwitchLSFG_GetPerformance() ? "On" : "Off");
+        break;
+#ifdef __SWITCH2__
+      case QUICK_FG_FP16:
+        text_append(text, sizeof(text), "%sHalf precision (FP16): %s\n", marker,
+                    SwitchLSFG_WantsFp16() ? "On" : "Off");
+        break;
+#endif
+      case QUICK_FG_MAKO_SCALER:
+        text_append(text, sizeof(text), "%sMAKO Scaler: %s\n", marker,
+                    SwitchLSFG_GetMakoScaler() ? "On" : "Off");
+        break;
+      case QUICK_FG_MAKO_SHARPNESS:
+        text_append(text, sizeof(text), "%sMAKO Sharpness: %u%%\n", marker,
+                    SwitchLSFG_GetMakoSharpness());
+        break;
+      case QUICK_FG_MAKO_SMAA:
+        text_append(text, sizeof(text), "%sMAKO SMAA: %s\n", marker,
+                    SwitchLSFG_GetMakoSMAA() ? "On" : "Off");
+        break;
+      case QUICK_FG_BACK:
+        text_append(text, sizeof(text), "%sBack\n", marker);
+        break;
+      default:
+        break;
+    }
+  }
+  text_append(text, sizeof(text), "\nA  Toggle     Left/Right  Change     B  Back");
+  quick_menu_message("nethersx2_quick_menu", text, 3600.0f);
+}
+
+static void quick_menu_fg_move(int dir) {
+  QuickMenuFrameGenItem rows[QUICK_FG_MAX];
+  const int count = quick_menu_fg_build_rows(rows, QUICK_FG_MAX);
+  for (int i = 0; i < count; ++i) {
+    g_quick_menu_lsfg_selection = (g_quick_menu_lsfg_selection + dir + count) % count;
+    if (rows[g_quick_menu_lsfg_selection] != QUICK_FG_STATUS) return;
+  }
+}
+
+static void quick_menu_fg_adjust(QuickMenuFrameGenItem item, int dir) {
+  if (!quick_menu_fg_item_enabled(item)) {
+    if (item == QUICK_FG_TOGGLE && !SwitchLSFG_IsInstalled())
+      quick_menu_status("Place Lossless.dll in sdmc:/config/lsfg/");
+    else if (item == QUICK_FG_TOGGLE && !SwitchLSFG_IsPrepared())
+      quick_menu_status("Enable LSFG in the launcher first (MAKO works without it)");
+    return;
+  }
+  const int step = dir ? dir : 1;
+  switch (item) {
+    case QUICK_FG_TOGGLE: {
+      const bool on = dir ? (dir > 0) : !SwitchLSFG_IsEnabled();
+      SwitchLSFG_RequestEnabled(on);
+      quick_menu_status(on ? "LSFG enabled" : "LSFG disabled");
+      return;
+    }
+    case QUICK_FG_MODE: {
+      const bool fixed = SwitchLSFG_GetMode() != LSFG_MODE_FIXED;
+      prefs_set_string("Wrapper/LSFGMode", fixed ? "fixed" : "adaptive");
+      break;
+    }
+    case QUICK_FG_MULTIPLIER: {
+      int m = (int)SwitchLSFG_GetMultiplier() + step;
+      if (m < 2) m = 4;
+      if (m > 4) m = 2;
+      prefs_set_int("Wrapper/LSFGMultiplier", m);
+      break;
+    }
+    case QUICK_FG_TARGET_FPS: {
+#ifdef __SWITCH2__
+      static const int targets[] = {0, 50, 60, 90, 120};
+#else
+      static const int targets[] = {0, 50, 60};
+#endif
+      const int n = (int)(sizeof(targets) / sizeof(*targets));
+      const int cur = (int)SwitchLSFG_GetTargetFps();
+      int idx = 0;
+      for (int i = 0; i < n; ++i) if (targets[i] == cur) { idx = i; break; }
+      idx = (idx + step + n) % n;
+      prefs_set_int("Wrapper/LSFGTargetFps", targets[idx]);
+      break;
+    }
+    case QUICK_FG_FLOW: {
+#ifdef __SWITCH2__
+      static const char *const vals[] = {"0.25", "0.5", "1"};
+#else
+      static const char *const vals[] = {"0.25", "0.5"};
+#endif
+      const int n = (int)(sizeof(vals) / sizeof(*vals));
+      const float cur = SwitchLSFG_GetFlowScale();
+      int idx = cur >= 1.0f ? n - 1 : cur >= 0.5f ? 1 : 0;
+      idx = (idx + step + n) % n;
+      prefs_set_string("Wrapper/LSFGFlowScale", vals[idx]);
+      break;
+    }
+    case QUICK_FG_PERFORMANCE: {
+      const bool on = dir ? (dir > 0) : !SwitchLSFG_GetPerformance();
+      prefs_set_bool("Wrapper/LSFGPerformance", on);
+      break;
+    }
+#ifdef __SWITCH2__
+    case QUICK_FG_FP16: {
+      const bool on = dir ? (dir > 0) : !SwitchLSFG_WantsFp16();
+      prefs_set_bool("Wrapper/LSFGFp16", on);
+      quick_menu_status("FP16 updated (Vulkan requires relaunch)");
+      break;
+    }
+#endif
+    case QUICK_FG_MAKO_SCALER: {
+      const bool on = dir ? (dir > 0) : !SwitchLSFG_GetMakoScaler();
+      prefs_set_bool("Wrapper/MakoScaler", on);
+      break;
+    }
+    case QUICK_FG_MAKO_SHARPNESS: {
+      int s = (int)SwitchLSFG_GetMakoSharpness() + step * 5;
+      if (s < 0) s = 0;
+      if (s > 100) s = 100;
+      prefs_set_int("Wrapper/MakoScalerSharpness", s);
+      break;
+    }
+    case QUICK_FG_MAKO_SMAA: {
+      const bool on = dir ? (dir > 0) : !SwitchLSFG_GetMakoSMAA();
+      prefs_set_bool("Wrapper/MakoSMAA", on);
+      break;
+    }
+    default:
+      return;
+  }
+  SwitchLSFG_ReloadRuntimeSettings();
+}
+#endif
 
 static void quick_menu_draw_framerate(void) {
   static const char *labels[] = {
@@ -1259,6 +1534,9 @@ static void quick_menu_draw_capture(void) {
 static void quick_menu_close(void) {
   quick_menu_message("nethersx2_quick_menu", "", 0.01f);
   g_quick_menu_mode = QUICK_MENU_CLOSED;
+#ifdef USE_FRAME_GENERATION
+  quick_menu_sync_lsfg_game_state();
+#endif
   if (g_quick_menu_restore_messages) {
     prefs_set_bool("EmuCore/GS/OsdShowMessages", false);
     prefs_save();
@@ -1287,7 +1565,8 @@ static void quick_menu_open(void) {
   if (g_quick_menu_ee_cycle_skip < 0) g_quick_menu_ee_cycle_skip = 0;
   if (g_quick_menu_ee_cycle_skip > 3) g_quick_menu_ee_cycle_skip = 3;
 #ifdef USE_FRAME_GENERATION
-  g_quick_menu_lsfg_enabled = vk_lsfg_is_enabled();
+  g_quick_menu_lsfg_last_preparing = SwitchLSFG_IsPreparing() ? 1 : 0;
+  quick_menu_sync_lsfg_game_state();
 #endif
   if (!prefs_get_bool("EmuCore/GS/OsdShowMessages", true)) {
     g_quick_menu_restore_messages = 1;
@@ -1384,13 +1663,6 @@ static void quick_menu_save_prefs_preserving_messages(void) {
     prefs_set_bool("EmuCore/GS/OsdShowMessages", true);
 }
 
-#ifdef USE_FRAME_GENERATION
-static void quick_menu_set_lsfg_enabled(bool enabled) {
-  g_quick_menu_lsfg_enabled = enabled;
-  vk_lsfg_request_enabled(enabled);
-}
-#endif
-
 static bool quick_menu_set_cheat_enabled(unsigned index, bool enabled) {
   if (!g_quick_cheat_load_ok || index >= g_quick_cheats.count ||
       !nx_cheat_set_enabled(g_quick_cheat_path, index, enabled))
@@ -1455,6 +1727,16 @@ static bool quick_menu_update(u64 down, u64 pressed) {
     }
     return true;
   }
+#ifdef USE_FRAME_GENERATION
+  if (g_quick_menu_mode == QUICK_MENU_MAIN || g_quick_menu_mode == QUICK_MENU_FRAMEGEN) {
+    const int preparing = SwitchLSFG_IsPreparing() ? 1 : 0;
+    if (preparing != g_quick_menu_lsfg_last_preparing) {
+      g_quick_menu_lsfg_last_preparing = preparing;
+      if (g_quick_menu_mode == QUICK_MENU_FRAMEGEN) quick_menu_draw_framegen();
+      else quick_menu_draw_main();
+    }
+  }
+#endif
   if (!pressed) return true;
 
   if (g_quick_menu_mode == QUICK_MENU_MAIN) {
@@ -1475,6 +1757,9 @@ static bool quick_menu_update(u64 down, u64 pressed) {
         case QUICK_ITEM_RESUME: quick_menu_close(); return true;
         case QUICK_ITEM_LOAD_STATE:
           nl.loadStateSlot(fake_env, NATIVE_CLASS, g_quick_menu_slot);
+#ifdef USE_FRAME_GENERATION
+          SwitchLSFG_ResetSession();
+#endif
           quick_menu_close();
           quick_menu_status("State loaded");
           return true;
@@ -1506,18 +1791,10 @@ static bool quick_menu_update(u64 down, u64 pressed) {
           return true;
 #ifdef USE_FRAME_GENERATION
         case QUICK_ITEM_LSFG:
-          if (!g_quick_menu_lsfg_enabled && !vk_lsfg_is_available()) {
-            quick_menu_status("Frame generation is disabled");
-            break;
-          }
-          {
-            const bool enabled = !g_quick_menu_lsfg_enabled;
-            quick_menu_set_lsfg_enabled(enabled);
-            quick_menu_status(enabled ?
-                "Frame generation enabled" :
-                "Frame generation disabled");
-          }
-          break;
+          g_quick_menu_mode = QUICK_MENU_FRAMEGEN;
+          g_quick_menu_lsfg_selection = 0;
+          quick_menu_draw_framegen();
+          return true;
 #endif
         case QUICK_ITEM_FRAMERATE:
           g_quick_menu_mode = QUICK_MENU_FRAMERATE;
@@ -1526,6 +1803,9 @@ static bool quick_menu_update(u64 down, u64 pressed) {
           return true;
         case QUICK_ITEM_RESET:
           nl.resetVM(fake_env, NATIVE_CLASS);
+#ifdef USE_FRAME_GENERATION
+          SwitchLSFG_ResetSession();
+#endif
           quick_menu_close();
           quick_menu_status("Console reset");
           return true;
@@ -1538,6 +1818,34 @@ static bool quick_menu_update(u64 down, u64 pressed) {
     quick_menu_draw_main();
     return true;
   }
+
+#ifdef USE_FRAME_GENERATION
+  if (g_quick_menu_mode == QUICK_MENU_FRAMEGEN) {
+    QuickMenuFrameGenItem rows[QUICK_FG_MAX];
+    const int count = quick_menu_fg_build_rows(rows, QUICK_FG_MAX);
+    if (g_quick_menu_lsfg_selection < 0 || g_quick_menu_lsfg_selection >= count)
+      g_quick_menu_lsfg_selection = 0;
+    if (pressed & HidNpadButton_Up) quick_menu_fg_move(-1);
+    if (pressed & HidNpadButton_Down) quick_menu_fg_move(1);
+    if (pressed & HidNpadButton_B) {
+      g_quick_menu_mode = QUICK_MENU_MAIN;
+      quick_menu_draw_main();
+      return true;
+    }
+    const QuickMenuFrameGenItem item = rows[g_quick_menu_lsfg_selection];
+    if ((pressed & HidNpadButton_A) && item == QUICK_FG_BACK) {
+      g_quick_menu_mode = QUICK_MENU_MAIN;
+      quick_menu_draw_main();
+      return true;
+    }
+    const int dir = (pressed & HidNpadButton_Right) ? 1 :
+                    (pressed & HidNpadButton_Left) ? -1 : 0;
+    if (dir || (pressed & HidNpadButton_A))
+      quick_menu_fg_adjust(item, dir);
+    quick_menu_draw_framegen();
+    return true;
+  }
+#endif
 
   if (g_quick_menu_mode == QUICK_MENU_DISC) {
     const int item_count = g_quick_disc_count + 1;
@@ -1564,6 +1872,9 @@ static bool quick_menu_update(u64 down, u64 pressed) {
         snprintf(g_disc_path, sizeof(g_disc_path), "%s", disc->path);
         prefs_set_disc_path(g_disc_path);
         prefs_set_string("EmuCore/DiscPath", g_disc_path);
+#ifdef USE_FRAME_GENERATION
+        SwitchLSFG_ResetSession();
+#endif
         quick_menu_close();
         char status[256];
         snprintf(status, sizeof(status), "Inserted %.220s", disc->name);
@@ -1606,6 +1917,9 @@ static bool quick_menu_update(u64 down, u64 pressed) {
         nl.toggleLimiterMode(fake_env, NATIVE_CLASS, 3);
         g_quick_menu_limiter_unlimited = unlimited;
         prefs_set_bool("EmuCore/GS/FrameLimitEnable", !unlimited);
+#ifdef USE_FRAME_GENERATION
+        quick_menu_sync_lsfg_game_state();
+#endif
       }
     } else if (direction &&
                g_quick_menu_framerate_selection == QUICK_FRAMERATE_NTSC) {
@@ -1752,6 +2066,9 @@ static void turbo_set_active(int active) {
   // Limiter mode 1 is Turbo; requesting it again returns the core to Nominal.
   nl.toggleLimiterMode(fake_env, NATIVE_CLASS, 1);
   g_turbo_active = active;
+#ifdef USE_FRAME_GENERATION
+  quick_menu_sync_lsfg_game_state();
+#endif
 }
 
 static void update_gamepads(void) {
@@ -1884,6 +2201,15 @@ int main(void) {
 
   // settings store: load nethersx2.ini + seed OpenGL/folder defaults
   prefs_init(PREFS_PATH);
+  g_quick_menu_limiter_unlimited = !prefs_get_bool("EmuCore/GS/FrameLimitEnable", true);
+#ifdef USE_FRAME_GENERATION
+#ifdef USE_DEKO3D
+  SwitchLSFG_Configure(true);
+#else
+  SwitchLSFG_Configure(false);
+#endif
+  quick_menu_sync_lsfg_game_state();
+#endif
 #if GS_RENDERER == GS_RENDERER_OGL && !defined(USE_DEKO3D)
   // The unified Mesa SDK contains both the native NVC0 Gallium driver and Zink. Select Zink before
   // libemucore initializes EGL; leaving the override unset preserves Mesa's native default.

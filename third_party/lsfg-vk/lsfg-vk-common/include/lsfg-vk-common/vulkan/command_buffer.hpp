@@ -67,6 +67,18 @@ namespace vk {
             const std::vector<vk::Barrier>& barriers,
             uint32_t x, uint32_t y, uint32_t z) const;
 
+        /// insert compute-to-compute image memory barriers for a batched wave of independent dispatches
+        void insertComputeBarriers(const vk::Vulkan& vk,
+            const std::vector<vk::Barrier>& barriers) const;
+
+        /// dispatch a compute shader without inserting a per-dispatch barrier; skips rebinding if pipeline matches
+        void dispatchNoBarrier(const vk::Vulkan& vk, const vk::Shader& shader, const vk::DescriptorSet& set,
+            uint32_t x, uint32_t y, uint32_t z, VkPipeline& lastPipeline) const;
+
+        /// update a uniform buffer in-stream on the GPU timeline (race-free with in-flight frames)
+        void updateBuffer(const vk::Vulkan& vk, const vk::Buffer& buffer,
+            const void* data, size_t size) const;
+
         /// copy buffer to image
         /// @param vk the vulkan instance
         /// @param buffer the source buffer

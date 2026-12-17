@@ -35,6 +35,11 @@ namespace lsfgvk::backend {
         /// @param idx frame index
         void render(const vk::Vulkan& vk, const vk::CommandBuffer& cmd, size_t idx) const;
 
+        /// batched wave helpers across independent pyramid levels (MAKO-derived)
+        void appendBarriers(size_t idx, std::vector<vk::Barrier>& out) const;
+        void dispatchNoBarrier(const vk::Vulkan& vk, const vk::CommandBuffer& cmd,
+            size_t idx, VkPipeline& lastPipeline) const;
+
         /// get the generated images
         /// @return vector of images
         [[nodiscard]] const auto& getImages() const { return this->images; }

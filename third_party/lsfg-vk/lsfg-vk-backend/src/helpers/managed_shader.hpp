@@ -27,6 +27,13 @@ namespace lsfgvk::backend {
         /// @throws ls::vulkan_error on failure
         void dispatch(const vk::Vulkan& vk,
             const vk::CommandBuffer& cmd, VkExtent2D extent) const;
+
+        /// append this shader's barriers into a shared wave barrier list
+        void appendBarriers(std::vector<vk::Barrier>& out) const;
+
+        /// dispatch after barriers were already issued for an independent wave
+        void dispatchNoBarrier(const vk::Vulkan& vk,
+            const vk::CommandBuffer& cmd, VkExtent2D extent, VkPipeline& lastPipeline) const;
     private:
         ls::R<const vk::Shader> shader;
 

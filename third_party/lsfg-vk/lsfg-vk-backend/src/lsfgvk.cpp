@@ -115,6 +115,7 @@ namespace lsfgvk::backend {
         /// (see lsfg-vk documentation)
         void scheduleFrames();
         void recordFrame(const vk::CommandBuffer& cmdbuf);
+        void recordFrame(const vk::CommandBuffer& cmdbuf, const float* timestamps, size_t count);
 
         [[nodiscard]] VkImage sourceImage(size_t index) const {
             return index ? this->sourceImages.second.handle() : this->sourceImages.first.handle();
@@ -164,6 +165,8 @@ namespace lsfgvk::backend {
             ls::lazy<Generate> generate;
         };
         std::vector<Pass> passes;
+        std::vector<float> cachedTimestamps;
+        std::vector<vk::Barrier> scratchBarriers;
     };
 }
 
@@ -271,7 +274,7 @@ namespace {
                 instanceFuncs, device.device, true);
             return {
                 device.instance, device.device, device.physicalDevice,
-                device.queueFamilyIndex, device.queue, false,
+                device.queueFamilyIndex, device.queue, device.fp16,
                 instanceFuncs, deviceFuncs,
                 std::nullopt, device.pipelineCachePath
             };
@@ -512,7 +515,8 @@ namespace {
                 constantBuffers.emplace_back(vk,
                     backend::getDefaultConstantBuffer(
                         i, count, flow
-                    )
+                    ),
+                    VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT
                 );
 
             return {
@@ -669,6 +673,12 @@ ContextImpl::ContextImpl(const InstanceImpl& instance,
         );
     }
 
+    this->cachedTimestamps.reserve(this->destImages.size());
+    for (size_t i = 0; i < this->destImages.size(); ++i)
+        this->cachedTimestamps.push_back(
+            backend::getDefaultConstantBuffer(i, this->destImages.size(), flow).timestamp);
+    this->scratchBarriers.reserve(64);
+
     // initialize all images
     std::vector<VkImage> images{};
     images.push_back(this->blackImage.handle());
@@ -815,15 +825,53 @@ void Context::scheduleFrames() {
 }
 
 void Context::recordFrame(const vk::CommandBuffer& cmdbuf) {
-    this->mipmaps.render(ctx.vk, cmdbuf, this->fidx);
-    for (size_t i = 0; i < 7; ++i) {
-        this->alpha0.at(6 - i).render(ctx.vk, cmdbuf);
-        this->alpha1.at(6 - i).render(ctx.vk, cmdbuf, this->fidx);
+    this->recordFrame(cmdbuf, nullptr, this->destImages.size());
+}
+
+void Context::recordFrame(const vk::CommandBuffer& cmdbuf, const float* timestamps, size_t count) {
+    const size_t activeCount = std::min(count, this->destImages.size());
+
+    // Upload any changed dynamic timestamps in-stream on the GPU timeline (MAKO uploadChangedTimestamp).
+    if (timestamps && activeCount > 0) {
+        for (size_t i = 0; i < activeCount; ++i) {
+            const float ts = std::clamp(timestamps[i], 0.05F, 0.95F);
+            if (this->cachedTimestamps.at(i) != ts) {
+                auto cb = backend::getDefaultConstantBuffer(i, this->destImages.size(), this->ctx.flow);
+                cb.timestamp = ts;
+                cmdbuf.updateBuffer(ctx.vk, this->ctx.constantBuffers.at(i), &cb, sizeof(cb));
+                this->cachedTimestamps.at(i) = ts;
+            }
+        }
     }
+
+    this->mipmaps.render(ctx.vk, cmdbuf, this->fidx);
+
+    // Batched independent Alpha0 dispatches across all 7 pyramid levels (21 barriers -> 3 barriers).
+    for (size_t step = 0; step < 3; ++step) {
+        this->scratchBarriers.clear();
+        for (size_t i = 0; i < 7; ++i)
+            this->alpha0.at(6 - i).appendStepBarriers(step, this->scratchBarriers);
+        cmdbuf.insertComputeBarriers(ctx.vk, this->scratchBarriers);
+        VkPipeline lastPipeline = VK_NULL_HANDLE;
+        for (size_t i = 0; i < 7; ++i)
+            this->alpha0.at(6 - i).dispatchStepNoBarrier(ctx.vk, cmdbuf, step, lastPipeline);
+    }
+
+    // Batched independent Alpha1 dispatches across all 7 pyramid levels (7 barriers -> 1 barrier).
+    this->scratchBarriers.clear();
+    for (size_t i = 0; i < 7; ++i)
+        this->alpha1.at(6 - i).appendBarriers(this->fidx, this->scratchBarriers);
+    cmdbuf.insertComputeBarriers(ctx.vk, this->scratchBarriers);
+    {
+        VkPipeline lastPipeline = VK_NULL_HANDLE;
+        for (size_t i = 0; i < 7; ++i)
+            this->alpha1.at(6 - i).dispatchNoBarrier(ctx.vk, cmdbuf, this->fidx, lastPipeline);
+    }
+
     this->beta0.render(ctx.vk, cmdbuf, this->fidx);
     this->beta1.render(ctx.vk, cmdbuf);
 
-    for (size_t i = 0; i < this->destImages.size(); ++i) {
+    for (size_t i = 0; i < activeCount; ++i) {
         const auto& pass = this->passes.at(i);
         for (size_t j = 0; j < 7; ++j) {
             pass.gamma0.at(j).render(ctx.vk, cmdbuf, this->fidx);
@@ -844,6 +892,15 @@ void Context::recordFrame(const vk::CommandBuffer& cmdbuf) {
 void Instance::recordFrame(Context& context, const vk::CommandBuffer& commandBuffer) {
     try {
         context.recordFrame(commandBuffer);
+    } catch (const std::exception& e) {
+        throw backend::error("Unable to record frame-generation passes", e);
+    }
+}
+
+void Instance::recordFrame(Context& context, const vk::CommandBuffer& commandBuffer,
+        const float* timestamps, size_t count) {
+    try {
+        context.recordFrame(commandBuffer, timestamps, count);
     } catch (const std::exception& e) {
         throw backend::error("Unable to record frame-generation passes", e);
     }

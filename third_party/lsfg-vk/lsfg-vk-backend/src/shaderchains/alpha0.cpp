@@ -71,3 +71,13 @@ void Alpha0::render(const vk::Vulkan& vk, const vk::CommandBuffer& cmd) const {
     this->sets.at(1).dispatch(vk, cmd, this->dispatchExtent0);
     this->sets.at(2).dispatch(vk, cmd, this->dispatchExtent1);
 }
+
+void Alpha0::appendStepBarriers(size_t step, std::vector<vk::Barrier>& out) const {
+    this->sets.at(step).appendBarriers(out);
+}
+
+void Alpha0::dispatchStepNoBarrier(const vk::Vulkan& vk, const vk::CommandBuffer& cmd,
+        size_t step, VkPipeline& lastPipeline) const {
+    const VkExtent2D ext = (step < 2) ? this->dispatchExtent0 : this->dispatchExtent1;
+    this->sets.at(step).dispatchNoBarrier(vk, cmd, ext, lastPipeline);
+}

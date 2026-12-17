@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 
 #include "tgsi/tgsi_text.h"
 #include "tgsi/tgsi_dump.h"
@@ -101,6 +102,8 @@ void UamFrontendExitOnce()
 
 void* UamCompileGlsl(const char* glsl, int stage, size_t* out_size, char** out_log)
 {
+  static std::mutex compiler_mutex;
+  std::lock_guard<std::mutex> guard(compiler_mutex);
   *out_size = 0;
   *out_log = nullptr;
 
