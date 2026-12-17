@@ -127,5 +127,5 @@ void invalidate_native_state();
 void reset_shader_cache();
 void lsfg_shutdown();
 void lsfg_prepare();
-GeneratedFrame lsfg_generate(const Image &source);
+GeneratedFrame lsfg_generate(const Image &source, const std::array<std::shared_ptr<Image>, 3> &backbuffers, int slot);
 }

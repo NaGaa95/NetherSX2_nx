@@ -13,10 +13,15 @@ Image *Gpu::backbuffer() {
 void Gpu::present() {
   Image *frame = backbuffer();
   if (!frame) return;
-  const GeneratedFrame generated = lsfg_generate(*frame);
+  const GeneratedFrame generated = lsfg_generate(*frame, m_backbuffers, m_slot);
   if (generated.image) {
     m_swapchain.setSwapInterval(1);
-    present_image(*generated.image);
+    if (generated.image == frame) {
+      image_written(frame);
+      present_backbuffer();
+    } else {
+      present_image(*generated.image);
+    }
     present_image(*generated.source);
     m_swapchain.setSwapInterval(m_swap_interval);
   } else {

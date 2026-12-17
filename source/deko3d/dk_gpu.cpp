@@ -232,7 +232,8 @@ bool Gpu::create_window(void *window, uint32_t width, uint32_t height) {
   std::array<const DkImage *, 3> images;
   for (unsigned i = 0; i < images.size(); ++i) {
     m_backbuffers[i] = create_image(width, height, DkImageFormat_RGBA8_Unorm, 1,
-        DkImageFlags_UsageRender | DkImageFlags_UsagePresent | DkImageFlags_Usage2DEngine);
+        DkImageFlags_UsageRender | DkImageFlags_UsagePresent |
+        DkImageFlags_Usage2DEngine | DkImageFlags_UsageLoadStore);
     if (!m_backbuffers[i]) { destroy_window(); return false; }
     images[i] = &m_backbuffers[i]->image;
   }

@@ -3,6 +3,7 @@
 #include <lsfg/backend/binding.hpp>
 #include <lsfg/backend/cache_load.hpp>
 #include <lsfg/backend/schedule.hpp>
+#include <lsfg/backend/waves.hpp>
 #include <lsfg/common/dksh.hpp>
 #include <lsfg/common/prepare.hpp>
 #include <lsfg/common/version.hpp>
@@ -47,6 +48,10 @@ public:
   std::vector<DkShader> shaders;
   std::vector<Image> images;
   std::vector<uint8_t> hazards;
+  std::vector<std::vector<backend::waves::Step>> waves;
+  static constexpr unsigned kMaxDirectOutputs = 3;
+  std::array<const Image *, kMaxDirectOutputs> direct_outputs{};
+  bool direct_ready = false;
   unsigned frame = 0, warmup = 0, generated = UINT32_MAX;
   uint32_t width = 0, height = 0;
 
@@ -115,13 +120,14 @@ public:
       return false;
     image_memory = gpu().allocate(arena.block_size(), DkMemBlockFlags_GpuCached |
                                   DkMemBlockFlags_Image | DkMemBlockFlags_ZeroFillInit);
-    descriptor_memory = gpu().allocate(uint64_t(descriptors.image_descriptors +
+    descriptor_memory = gpu().allocate(uint64_t(descriptors.image_descriptors + kMaxDirectOutputs +
                                                backend::sampler_descriptor_count) * sizeof(DkImageDescriptor));
     if (plan.uniform_buffers)
       uniform_memory = gpu().allocate(uint64_t(plan.uniform_buffers) * backend::uniform_buffer_stride);
     if (!image_memory || !descriptor_memory || (plan.uniform_buffers && !uniform_memory)) return false;
     images.resize(plan.images.size());
     auto *table = static_cast<DkImageDescriptor *>(descriptor_memory->cpu());
+    memset(table, 0, size_t(descriptors.image_descriptors + kMaxDirectOutputs) * sizeof(DkImageDescriptor));
     for (unsigned i = 0; i < images.size(); ++i) {
       const auto &layout = descriptors.images[i];
       auto &image = images[i];
@@ -134,7 +140,7 @@ public:
       if (layout.storage != backend::no_descriptor)
         dkImageDescriptorInitialize(&table[layout.storage], &view, true, false);
     }
-    auto *samplers = reinterpret_cast<DkSamplerDescriptor *>(table + descriptors.image_descriptors);
+    auto *samplers = reinterpret_cast<DkSamplerDescriptor *>(table + descriptors.image_descriptors + kMaxDirectOutputs);
     for (unsigned i = 0; i < backend::sampler_descriptor_count; ++i) {
       DkSampler sampler;
       dkSamplerDefaults(&sampler);
@@ -152,68 +158,134 @@ public:
              &constants, sizeof(constants));
     }
     hazards.assign(images.size(), 0);
+    direct_outputs.fill(nullptr);
+    direct_ready = false;
+    waves.assign(schedule.cycle, {});
+    for (unsigned p = 0; p < schedule.cycle; ++p) {
+      std::vector<backend::waves::Step> plain;
+      if (!backend::waves::build(cache.graph, p, waves[p]) ||
+          !backend::waves::same_result(cache.graph, p, waves[p]) ||
+          !backend::waves::graph_order(cache.graph, p, plain) ||
+          backend::waves::waits(waves[p]) > backend::waves::waits(plain)) {
+        waves.clear();
+        break;
+      }
+    }
     frame = warmup = 0;
     width = w; height = h;
 
     return true;
   }
 
-  GeneratedFrame generate(const Image &source) {
+  void sync_direct_outputs(const std::array<std::shared_ptr<Image>, 3> &backbuffers) {
+    bool same = direct_ready;
+    for (unsigned i = 0; i < kMaxDirectOutputs; ++i)
+      same = same && direct_outputs[i] == backbuffers[i].get();
+    if (same) return;
+    direct_ready = false;
+    direct_outputs.fill(nullptr);
+    if (generated >= descriptors.images.size() ||
+        descriptors.images[generated].sampled != backend::no_descriptor ||
+        descriptors.images[generated].storage == backend::no_descriptor)
+      return;
+    for (unsigned i = 0; i < kMaxDirectOutputs; ++i)
+      if (!backbuffers[i] || backbuffers[i]->width != width || backbuffers[i]->height != height)
+        return;
+    gpu().finish();
+    auto *table = static_cast<DkImageDescriptor *>(descriptor_memory->cpu());
+    for (unsigned i = 0; i < kMaxDirectOutputs; ++i) {
+      const auto view = backbuffers[i]->view();
+      dkImageDescriptorInitialize(&table[descriptors.image_descriptors + i], &view, true, false);
+      direct_outputs[i] = backbuffers[i].get();
+    }
+    direct_ready = true;
+  }
+
+  void emit_dispatch(DkCmdBuf commands, const backend::DispatchBinding &binding, int direct_slot) {
+    std::array<DkResHandle, backend::max_texture_slots> textures{};
+    std::array<DkResHandle, backend::max_storage_slots> storages{};
+    unsigned texture_slots = 0, storage_slots = 0;
+    for (unsigned i = 0; i < binding.texture_count; ++i) {
+      const auto &texture = binding.textures[i];
+      textures[texture.slot] = dkMakeTextureHandle(texture.descriptor, texture.sampler);
+      texture_slots = std::max(texture_slots, texture.slot + 1);
+    }
+    for (unsigned i = 0; i < binding.storage_count; ++i) {
+      const auto &storage = binding.storages[i];
+      const unsigned descriptor = (direct_slot >= 0 && storage.image == generated)
+          ? descriptors.image_descriptors + unsigned(direct_slot)
+          : storage.descriptor;
+      storages[storage.slot] = dkMakeImageHandle(descriptor);
+      storage_slots = std::max(storage_slots, storage.slot + 1);
+    }
+    const DkShader *shader = &shaders[binding.pass];
+    dkCmdBufBindShaders(commands, DkStageFlag_Compute, &shader, 1);
+    if (texture_slots) dkCmdBufBindTextures(commands, DkStage_Compute, 0, textures.data(), texture_slots);
+    if (storage_slots) dkCmdBufBindImages(commands, DkStage_Compute, 0, storages.data(), storage_slots);
+    if (binding.uniform_slot != backend::no_slot)
+      dkCmdBufBindUniformBuffer(commands, DkStage_Compute, binding.uniform_slot,
+          uniform_memory->gpu() + binding.uniform_buffer * backend::uniform_buffer_stride,
+          backend::uniform_buffer_stride);
+    dkCmdBufDispatchCompute(commands, binding.groups_x, binding.groups_y, 1);
+  }
+
+  GeneratedFrame generate(const Image &source, const std::array<std::shared_ptr<Image>, 3> &backbuffers, int slot) {
     if ((source.width != width || source.height != height) && !allocate(source.width, source.height)) return {};
+    sync_direct_outputs(backbuffers);
+    const bool ready = warmup >= schedule.warmup_frames;
+    const int active_direct = (ready && direct_ready && slot >= 0 && slot < int(kMaxDirectOutputs) &&
+                               direct_outputs[unsigned(slot)] == &source) ? slot : -1;
     const auto src = source.view(), dst = images[frame % graph::history_image_count].view();
     const DkImageRect rect{0,0,0,width,height,1};
     const DkCmdBuf commands = gpu().commands();
     gpu().barrier(DkBarrier_Full, DkInvalidateFlags_Image);
     dkCmdBufBlitImage(commands, &src, &rect, &dst, &rect, 0, 0);
-    dkCmdBufBindImageDescriptorSet(commands, descriptor_memory->gpu(), descriptors.image_descriptors);
+    dkCmdBufBindImageDescriptorSet(commands, descriptor_memory->gpu(),
+        descriptors.image_descriptors + (direct_ready ? kMaxDirectOutputs : 0u));
     dkCmdBufBindSamplerDescriptorSet(commands, descriptor_memory->gpu() +
-        descriptors.image_descriptors * sizeof(DkImageDescriptor), backend::sampler_descriptor_count);
+        (descriptors.image_descriptors + kMaxDirectOutputs) * sizeof(DkImageDescriptor),
+        backend::sampler_descriptor_count);
     gpu().barrier(DkBarrier_Full, DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors);
-    std::fill(hazards.begin(), hazards.end(), 0);
-    for (unsigned dispatch = 0; dispatch < cache.graph.dispatches.size(); ++dispatch) {
-      backend::DispatchBinding binding;
-      if (!lsfg::succeeded(backend::bind(cache, plan, descriptors, dispatch, frame, binding))) {
-        width = height = 0;
-        return {};
+    if (frame < waves.size() && waves[frame].size() == cache.graph.dispatches.size()) {
+      for (const auto &step : waves[frame]) {
+        if (step.wait)
+          gpu().barrier(DkBarrier_Primitives, step.invalidate ? uint32_t(DkInvalidateFlags_Image) : 0u);
+        backend::DispatchBinding binding;
+        if (!lsfg::succeeded(backend::bind(cache, plan, descriptors, step.dispatch, frame, binding))) {
+          width = height = 0;
+          return {};
+        }
+        emit_dispatch(commands, binding, active_direct);
       }
-      bool barrier = false;
-      uint32_t invalidate = 0;
-      for (unsigned i = 0; i < binding.texture_count; ++i)
-        if (hazards[binding.textures[i].image] & 2) { barrier = true; invalidate |= DkInvalidateFlags_Image; }
-      for (unsigned i = 0; i < binding.storage_count; ++i)
-        if (hazards[binding.storages[i].image]) barrier = true;
-      if (barrier) {
-        gpu().barrier(DkBarrier_Primitives, invalidate);
-        std::fill(hazards.begin(), hazards.end(), 0);
+    } else {
+      std::fill(hazards.begin(), hazards.end(), 0);
+      for (unsigned dispatch = 0; dispatch < cache.graph.dispatches.size(); ++dispatch) {
+        backend::DispatchBinding binding;
+        if (!lsfg::succeeded(backend::bind(cache, plan, descriptors, dispatch, frame, binding))) {
+          width = height = 0;
+          return {};
+        }
+        bool barrier = false;
+        uint32_t invalidate = 0;
+        for (unsigned i = 0; i < binding.texture_count; ++i)
+          if (hazards[binding.textures[i].image] & 2) { barrier = true; invalidate |= DkInvalidateFlags_Image; }
+        for (unsigned i = 0; i < binding.storage_count; ++i)
+          if (hazards[binding.storages[i].image]) barrier = true;
+        if (barrier) {
+          gpu().barrier(DkBarrier_Primitives, invalidate);
+          std::fill(hazards.begin(), hazards.end(), 0);
+        }
+        for (unsigned i = 0; i < binding.texture_count; ++i) hazards[binding.textures[i].image] |= 1;
+        for (unsigned i = 0; i < binding.storage_count; ++i) hazards[binding.storages[i].image] |= 2;
+        emit_dispatch(commands, binding, active_direct);
       }
-      std::array<DkResHandle, backend::max_texture_slots> textures{};
-      std::array<DkResHandle, backend::max_storage_slots> storages{};
-      unsigned texture_slots = 0, storage_slots = 0;
-      for (unsigned i = 0; i < binding.texture_count; ++i) {
-        const auto &texture = binding.textures[i];
-        textures[texture.slot] = dkMakeTextureHandle(texture.descriptor, texture.sampler);
-        texture_slots = std::max(texture_slots, texture.slot + 1);
-        hazards[texture.image] |= 1;
-      }
-      for (unsigned i = 0; i < binding.storage_count; ++i) {
-        const auto &storage = binding.storages[i];
-        storages[storage.slot] = dkMakeImageHandle(storage.descriptor);
-        storage_slots = std::max(storage_slots, storage.slot + 1);
-        hazards[storage.image] |= 2;
-      }
-      const DkShader *shader = &shaders[binding.pass];
-      dkCmdBufBindShaders(commands, DkStageFlag_Compute, &shader, 1);
-      if (texture_slots) dkCmdBufBindTextures(commands, DkStage_Compute, 0, textures.data(), texture_slots);
-      if (storage_slots) dkCmdBufBindImages(commands, DkStage_Compute, 0, storages.data(), storage_slots);
-      if (binding.uniform_slot != backend::no_slot)
-        dkCmdBufBindUniformBuffer(commands, DkStage_Compute, binding.uniform_slot,
-            uniform_memory->gpu() + binding.uniform_buffer * backend::uniform_buffer_stride,
-            backend::uniform_buffer_stride);
-      dkCmdBufDispatchCompute(commands, binding.groups_x, binding.groups_y, 1);
     }
-    gpu().barrier(DkBarrier_Primitives, DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors);
+    gpu().barrier(active_direct >= 0 ? DkBarrier_Full : DkBarrier_Primitives,
+        DkInvalidateFlags_Image | DkInvalidateFlags_Descriptors);
     invalidate_native_state();
-    const GeneratedFrame result{&images[generated], &images[frame % graph::history_image_count]};
+    const GeneratedFrame result{
+        active_direct >= 0 ? direct_outputs[unsigned(active_direct)] : &images[generated],
+        &images[frame % graph::history_image_count]};
     frame = (frame + 1) % schedule.cycle;
     return ++warmup > schedule.warmup_frames ? result : GeneratedFrame{};
   }
@@ -277,7 +349,7 @@ void lsfg_prepare() {
   requested = 0;
 }
 
-GeneratedFrame lsfg_generate(const Image &source) {
+GeneratedFrame lsfg_generate(const Image &source, const std::array<std::shared_ptr<Image>, 3> &backbuffers, int slot) {
   const bool enabled = requested && available;
   const uint64_t now = monotonic_ns();
   uint64_t interval = last_source && now > last_source ? now - last_source : 0;
@@ -303,7 +375,7 @@ GeneratedFrame lsfg_generate(const Image &source) {
   }
   high_rate = 0;
   if (rate_decision < 0) return {};
-  const GeneratedFrame result = session->generate(source);
+  const GeneratedFrame result = session->generate(source, backbuffers, slot);
   if (!session->width) {
     available = requested = 0;
   }
